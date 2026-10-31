@@ -1016,7 +1016,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				vh.Marker,
 				media.Payload,
 			)
-			if recoveryNeeded && shouldSendVideoPLI(lastVideoPLI, vh.Ssrc, time.Now()) {
+			if takeVideoPLI(call, recoveryNeeded, lastVideoPLI, vh.Ssrc, time.Now()) {
 				packet, feedbackErr := videoRtcp.pictureLossIndication(vh.Ssrc)
 				if feedbackErr == nil {
 					_, feedbackErr = ch.Send(packet)
@@ -1037,16 +1037,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				e.c.diag.Emit("video", map[string]any{"event": "frame", "ssrc": vh.Ssrc, "bytes": len(frame)})
 				deliveredParticipantFrame := false
 				if call != nil {
-					deliveredParticipantFrame = call.dispatchParticipantVideoFrame(ParticipantVideoFrame{
-						ParticipantID: media.ParticipantID,
-						Sender:        media.UserJID,
-						Device:        media.DeviceJID,
-						PID:           media.PID,
-						HasPID:        media.HasPID,
-						SSRC:          vh.Ssrc,
-						Orientation:   videoState.orientation,
-						AccessUnit:    frame,
-					})
+					deliveredParticipantFrame = call.dispatchParticipantVideoFrame(
+						participantVideoFrame(media, videoState.orientation, frame))
 				}
 				if sink := callVideoSink(call); sink != nil {
 					if err := sink.WriteVideo(frame); err != nil {
@@ -1378,6 +1370,38 @@ func (s *mediaSrtcpSender) groupSenderReport(stats rtp.RtcpSenderStats, nowMs ui
 		s.index++
 	}
 	return packet, err
+}
+
+// participantVideoFrame is the frame handed to Call.OnParticipantVideoFrame for one
+// complete access unit; media is its last (marker) packet, whose header carries the
+// access unit's RTP timestamp.
+func participantVideoFrame(media unprotectedParticipantMedia, orientation int, accessUnit []byte) ParticipantVideoFrame {
+	return ParticipantVideoFrame{
+		ParticipantID: media.ParticipantID,
+		Sender:        media.UserJID,
+		Device:        media.DeviceJID,
+		PID:           media.PID,
+		HasPID:        media.HasPID,
+		SSRC:          media.Header.Ssrc,
+		Orientation:   orientation,
+		RTPTimestamp:  media.Header.Timestamp,
+		AccessUnit:    accessUnit,
+	}
+}
+
+// takeVideoPLI reports whether this video packet should send a PLI to its sender: after
+// RTP loss, or when the application asked with Call.RequestPeerKeyframe. The request is
+// cleared only when a PLI actually goes out, so one that meets the throttle stays pending
+// for the next packet instead of being lost.
+func takeVideoPLI(call *Call, recoveryNeeded bool, lastSent map[uint32]time.Time, mediaSSRC uint32, now time.Time) bool {
+	want := recoveryNeeded || (call != nil && call.peerKeyframeWanted.Load())
+	if !want || !shouldSendVideoPLI(lastSent, mediaSSRC, now) {
+		return false
+	}
+	if call != nil {
+		call.peerKeyframeWanted.Store(false)
+	}
+	return true
 }
 
 func shouldSendVideoPLI(lastSent map[uint32]time.Time, mediaSSRC uint32, now time.Time) bool {

@@ -65,7 +65,10 @@ type ParticipantVideoFrame struct {
 	HasPID        bool
 	SSRC          uint32
 	Orientation   int
-	AccessUnit    []byte
+	// RTPTimestamp is the sender's 90 kHz RTP timestamp of the access unit (all its
+	// packets share it), so a consumer can keep the sender's frame timing.
+	RTPTimestamp uint32
+	AccessUnit   []byte
 }
 
 func cloneParticipantVideoFrame(frame ParticipantVideoFrame) ParticipantVideoFrame {

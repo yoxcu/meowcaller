@@ -2,7 +2,9 @@ package meowcaller
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/purpshell/meowcaller/signaling"
@@ -46,6 +48,9 @@ type Call struct {
 	handRaises                map[types.JID]bool
 	onScreenShare             func(ScreenShareState)
 	screenShares              map[types.JID]ScreenShareState
+	// peerKeyframeWanted is set by RequestPeerKeyframe and cleared by the media loop
+	// when it sends the PLI.
+	peerKeyframeWanted atomic.Bool
 }
 
 // GroupCallState is a sanitized group-call roster. Transaction zero may contain
@@ -651,6 +656,19 @@ func (c *Call) onReactionFn() func(CallReaction) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.onReaction
+}
+
+// RequestPeerKeyframe asks the peer for an IDR: the next inbound video packet sends a
+// PLI to its sender, throttled like the PLIs after RTP loss (one per 300 ms per SSRC). It
+// never blocks and fails only once the call has ended. Use it when a consumer of the
+// peer's video (a new viewer, a decoder that lost sync) needs a key frame sooner than the
+// sender's next periodic one.
+func (c *Call) RequestPeerKeyframe() error {
+	if c.State() == CallPhaseEnded {
+		return errors.New("meowcaller: call is not active")
+	}
+	c.peerKeyframeWanted.Store(true)
+	return nil
 }
 
 func (c *Call) requestVideoKeyframe() {

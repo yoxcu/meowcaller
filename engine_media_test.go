@@ -50,6 +50,68 @@ func TestVideoPLIThrottleIsParticipantScoped(t *testing.T) {
 	}
 }
 
+func TestParticipantVideoFrameCarriesRTPTimestamp(t *testing.T) {
+	media := unprotectedParticipantMedia{
+		ParticipantID: "300:4@lid",
+		Header:        rtp.RtpHeader{Marker: true, Ssrc: 0x12345678, Timestamp: 0xfffff000},
+	}
+	au := []byte{0, 0, 0, 1, 0x65, 1}
+	got := participantVideoFrame(media, 1, au)
+	if got.RTPTimestamp != 0xfffff000 || got.SSRC != 0x12345678 || got.Orientation != 1 ||
+		got.ParticipantID != "300:4@lid" || !bytes.Equal(got.AccessUnit, au) {
+		t.Fatalf("participant frame = %#v", got)
+	}
+}
+
+func TestRequestPeerKeyframeIsConsumedByNextVideoPacket(t *testing.T) {
+	call := &Call{}
+	lastSent := make(map[uint32]time.Time)
+	now := time.Unix(100, 0)
+	if takeVideoPLI(call, false, lastSent, 1, now) {
+		t.Fatal("PLI sent without loss or request")
+	}
+	if err := call.RequestPeerKeyframe(); err != nil {
+		t.Fatalf("RequestPeerKeyframe: %v", err)
+	}
+	if !takeVideoPLI(call, false, lastSent, 1, now) {
+		t.Fatal("requested PLI was not sent on the next packet")
+	}
+	if takeVideoPLI(call, false, lastSent, 1, now.Add(time.Second)) {
+		t.Fatal("one request sent two PLIs")
+	}
+}
+
+func TestRequestPeerKeyframeInsideThrottleStaysPending(t *testing.T) {
+	call := &Call{}
+	lastSent := make(map[uint32]time.Time)
+	now := time.Unix(100, 0)
+	if !takeVideoPLI(call, true, lastSent, 1, now) {
+		t.Fatal("loss PLI was not sent")
+	}
+	if err := call.RequestPeerKeyframe(); err != nil {
+		t.Fatalf("RequestPeerKeyframe: %v", err)
+	}
+	if takeVideoPLI(call, false, lastSent, 1, now.Add(videoPLIInterval/2)) {
+		t.Fatal("request inside the throttle sent a PLI")
+	}
+	if !takeVideoPLI(call, false, lastSent, 1, now.Add(videoPLIInterval)) {
+		t.Fatal("request inside the throttle was lost")
+	}
+	if takeVideoPLI(call, false, lastSent, 1, now.Add(3*videoPLIInterval)) {
+		t.Fatal("request stayed pending after its PLI went out")
+	}
+}
+
+func TestRequestPeerKeyframeFailsAfterCallEnded(t *testing.T) {
+	call := &Call{phase: CallPhaseEnded}
+	if err := call.RequestPeerKeyframe(); err == nil {
+		t.Fatal("RequestPeerKeyframe on an ended call returned nil")
+	}
+	if takeVideoPLI(call, false, make(map[uint32]time.Time), 1, time.Unix(100, 0)) {
+		t.Fatal("refused request still sent a PLI")
+	}
+}
+
 func TestVideoSenderStartsAtIDRAndUsesWhatsappHeaders(t *testing.T) {
 	callKey := iota32()
 	pipe, err := NewMediaPipeline(callKey, "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
