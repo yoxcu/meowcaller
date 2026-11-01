@@ -220,6 +220,27 @@ func TestInboundVideoStopOnlyDisablesRemoteFlow(t *testing.T) {
 	}
 }
 
+func TestInboundVideoStateOrientation(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.calls[call.ID()].videoTx = &videoSender{}
+	var got VideoState
+	call.OnVideoState(func(state VideoState) { got = state })
+
+	for _, tc := range []struct {
+		attr string // "" = no device_orientation attribute
+		want int
+	}{{"1", 1}, {"", -1}, {"0", 0}, {"x", -1}} {
+		node := videoStateNode(signaling.VideoStateDisabled)
+		if tc.attr != "" {
+			node.Attrs["device_orientation"] = tc.attr
+		}
+		eng.onVideoStanza(node)
+		if got.Orientation != tc.want {
+			t.Errorf("device_orientation %q: Orientation = %d, want %d", tc.attr, got.Orientation, tc.want)
+		}
+	}
+}
+
 func TestInboundVideoEnabledDoesNotRestartLocalFlow(t *testing.T) {
 	eng, call := testEngineWithOutgoingCall()
 	m := eng.calls[call.ID()]

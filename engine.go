@@ -1144,7 +1144,12 @@ func (e *engine) onVideoStanza(v *waBinary.Node) {
 		return
 	}
 	state, _ := strconv.Atoi(ag.OptionalString("state"))
-	orientation, _ := strconv.Atoi(ag.OptionalString("device_orientation"))
+	// A stanza without device_orientation (or with an unparsable one) says nothing about
+	// it: -1, not 0, which would read as "upright" and replace a real earlier value.
+	orientation := -1
+	if o, err := strconv.Atoi(ag.OptionalString("device_orientation")); err == nil {
+		orientation = o
+	}
 	e.c.log.Debug().Str("call_id", callID).Int("state", state).Int("orientation", orientation).Msg("inbound video state")
 	e.mu.Lock()
 	m := e.calls[callID]

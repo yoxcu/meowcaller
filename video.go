@@ -49,7 +49,7 @@ type VideoState struct {
 	// Upgrade reports a mid-call audio→video upgrade (state == 11).
 	Upgrade bool
 	// Orientation is the peer's device orientation (0..3); rotate the rendered video by
-	// Orientation × 90° to display upright.
+	// Orientation × 90° to display upright. -1 when the stanza carries none.
 	Orientation int
 	// Raw is the unmapped "state" attribute value.
 	Raw int
