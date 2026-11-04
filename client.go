@@ -39,11 +39,20 @@ type CallOptions struct {
 	Video bool
 }
 
+// MinGroupCallTargets and MaxGroupCallTargets bound an outbound group call's distinct
+// remote targets (the call's connected-limit of 32 counts this client too). An
+// integrator that checks a roster before it rings anyone reads the bound here.
+const (
+	MinGroupCallTargets = 2
+	MaxGroupCallTargets = 31
+)
+
 // ErrGroupTooSmall and ErrGroupTooLarge are the bound on an outbound group call's
-// distinct remote targets, two to 31. GroupCallWithOptions returns them.
+// distinct remote targets, MinGroupCallTargets to MaxGroupCallTargets.
+// GroupCallWithOptions returns them.
 var (
 	ErrGroupTooSmall = errors.New("meowcaller: group call requires at least two distinct remote targets")
-	ErrGroupTooLarge = errors.New("meowcaller: group call supports at most 31 remote targets")
+	ErrGroupTooLarge = fmt.Errorf("meowcaller: group call supports at most %d remote targets", MaxGroupCallTargets)
 )
 
 // GroupCallOptions controls media and optional chat binding for an outbound group call.
@@ -119,13 +128,13 @@ func (c *Client) GroupCallByIDWithOptions(
 	if err != nil {
 		return nil, err
 	}
-	if len(targets) < 2 {
+	if len(targets) < MinGroupCallTargets {
 		return nil, errors.New("meowcaller: group call by ID requires at least two remote members")
 	}
-	if len(targets) > 31 {
+	if len(targets) > MaxGroupCallTargets {
 		return nil, fmt.Errorf(
-			"meowcaller: group call by ID has %d remote members; at most 31 can be called",
-			len(targets),
+			"meowcaller: group call by ID has %d remote members; at most %d can be called",
+			len(targets), MaxGroupCallTargets,
 		)
 	}
 	opts.GroupJID = groupJID.String()

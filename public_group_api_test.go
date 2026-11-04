@@ -315,6 +315,10 @@ func TestGroupCallBoundErrors(t *testing.T) {
 		}
 		return out
 	}
+	if MinGroupCallTargets != 2 || MaxGroupCallTargets != 31 ||
+		ErrGroupTooLarge.Error() != "meowcaller: group call supports at most 31 remote targets" {
+		t.Fatalf("bound %d..%d, %q", MinGroupCallTargets, MaxGroupCallTargets, ErrGroupTooLarge)
+	}
 	for n, want := range map[int]error{0: ErrGroupTooSmall, 1: ErrGroupTooSmall, 32: ErrGroupTooLarge} {
 		if _, err := c.GroupCallWithOptions(context.Background(), targets(n), GroupCallOptions{}); !errors.Is(err, want) {
 			t.Errorf("%d targets: err = %v, want %v", n, err, want)
@@ -325,11 +329,24 @@ func TestGroupCallBoundErrors(t *testing.T) {
 	if _, err := c.GroupCallWithOptions(context.Background(), twice, GroupCallOptions{}); !errors.Is(err, ErrGroupTooSmall) {
 		t.Errorf("one target twice: err = %v, want ErrGroupTooSmall", err)
 	}
-	for _, n := range []int{2, 31} {
+	for _, n := range []int{MinGroupCallTargets, MaxGroupCallTargets} {
 		selected, err := c.eng.resolveGroupTargets(context.Background(), targets(n), self)
 		if err != nil || len(selected) != n {
 			t.Errorf("%d targets: %d selected, err = %v", n, len(selected), err)
 		}
+	}
+	// GroupCallByIDWithOptions checks the same bound on the roster, with upstream's text.
+	c.ownGroupJIDs = func() []types.JID { return []types.JID{self} }
+	c.getGroupInfo = func(context.Context, types.JID) (*types.GroupInfo, error) {
+		var roster []types.GroupParticipant
+		for i := range MaxGroupCallTargets + 1 {
+			roster = append(roster, types.GroupParticipant{LID: types.NewJID(strconv.Itoa(100000000000100+i), types.HiddenUserServer)})
+		}
+		return &types.GroupInfo{Participants: roster}, nil
+	}
+	_, err := c.GroupCallByIDWithOptions(context.Background(), "120363000000000001", GroupCallOptions{})
+	if err == nil || err.Error() != "meowcaller: group call by ID has 32 remote members; at most 31 can be called" {
+		t.Errorf("32 members by ID: err = %v", err)
 	}
 }
 

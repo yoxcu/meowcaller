@@ -279,10 +279,10 @@ func (e *engine) resolveGroupTargets(
 		seen[participant] = struct{}{}
 		selected = append(selected, participant)
 	}
-	if len(selected) < 2 {
+	if len(selected) < MinGroupCallTargets {
 		return nil, ErrGroupTooSmall
 	}
-	if len(selected) > 31 {
+	if len(selected) > MaxGroupCallTargets {
 		return nil, ErrGroupTooLarge
 	}
 	return selected, nil

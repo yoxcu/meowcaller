@@ -261,7 +261,7 @@ var jidLoggedDerivations = map[string]string{
 
 var (
 	jidArgPattern = regexp.MustCompile(`(?i)jid|lid|from|creator|peer|self|recipient|target|participant|device|user|sender`)
-	notJIDArg     = regexp.MustCompile(`(?i)(^|\.)call_?id$|index$|^len\(|\.pid$|enctype$|ssrc\)?$`)
+	notJIDArg     = regexp.MustCompile(`(?i)(^|\.)call_?id$|index$|^len\(|\.pid$|enctype$|ssrc\)?$|^M(in|ax)GroupCallTargets$`)
 )
 
 // TestJIDLogSiteInventory finds every zerolog Str field and fmt.Errorf argument in the
