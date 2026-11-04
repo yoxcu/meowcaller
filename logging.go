@@ -3,15 +3,17 @@ package meowcaller
 import (
 	"github.com/purpshell/meowcaller/diag"
 	"github.com/rs/zerolog"
+	"github.com/polymorfa/hypermeow/types"
 )
 
-// Option configures optional, non-behavioral aspects of the call/media types —
-// currently the diagnostic logger. The zero configuration logs nothing.
+// Option configures optional, non-behavioral aspects of the call/media types — the
+// diagnostic logger and how it names JIDs. The zero configuration logs nothing.
 type Option func(*config)
 
 type config struct {
-	log  zerolog.Logger
-	diag *diag.Recorder
+	log   zerolog.Logger
+	diag  *diag.Recorder
+	names jidNames
 }
 
 func resolveConfig(opts []Option) config {
@@ -36,4 +38,49 @@ func WithLogger(l zerolog.Logger) Option {
 // diag emit is a no-op at zero cost.
 func WithDiagnostics(rec *diag.Recorder) Option {
 	return func(c *config) { c.diag = rec }
+}
+
+// WithJIDFormatter sets how JIDs are written into log lines and into the errors the
+// library returns, for an integrator whose logs must not carry phone numbers or group
+// IDs. Without it every site writes what it always wrote: the JID's text, or only its
+// user part where a message names a user. Not affected: the rtp and srtp packages'
+// own lines, which name a participant only by its device LID (the key derivation
+// input), and the diag recorder, which records raw values by design.
+func WithJIDFormatter(f func(types.JID) string) Option {
+	return func(c *config) { c.names = f }
+}
+
+// jidNames writes JIDs into log lines and errors: the WithJIDFormatter function, or
+// nil for each site's own text. Every JID-bearing log field and error of this package
+// goes through it; TestJIDLogSiteInventory keeps the list.
+type jidNames func(types.JID) string
+
+// jid names j.
+func (f jidNames) jid(j types.JID) string {
+	if f == nil {
+		return j.String()
+	}
+	return f(j)
+}
+
+// text names a JID held as text (a peer or participant ID, a call target). A text that
+// does not parse reaches the formatter as a JID whose server is that text, so a
+// formatter that masks unknown servers masks it too.
+func (f jidNames) text(s string) string {
+	if f == nil {
+		return s
+	}
+	j, err := types.ParseJID(s)
+	if err != nil {
+		j = types.JID{Server: s}
+	}
+	return f(j)
+}
+
+// user names j where a message carries only its user part.
+func (f jidNames) user(j types.JID) string {
+	if f == nil {
+		return j.User
+	}
+	return f(j)
 }

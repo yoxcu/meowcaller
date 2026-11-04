@@ -45,35 +45,40 @@ type CallSession struct {
 	IsVideo     bool
 	phase       CallPhase
 	log         zerolog.Logger
+	names       jidNames
 }
 
 // NewOutgoingSession starts an outgoing call session in the Idle phase.
 func NewOutgoingSession(callID string, peerJID, callCreator types.JID, opts ...Option) *CallSession {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/src/voip/session.rs#L45-L54
+	cfg := resolveConfig(opts)
 	s := &CallSession{
 		CallID:      callID,
 		PeerJID:     peerJID,
 		CallCreator: callCreator,
 		Direction:   CallDirectionOutgoing,
 		phase:       CallPhaseIdle,
-		log:         resolveConfig(opts).log,
+		log:         cfg.log,
+		names:       cfg.names,
 	}
-	s.log.Debug().Str("call_id", callID).Str("peer_jid", peerJID.String()).Str("direction", "outgoing").Msg("call session created")
+	s.log.Debug().Str("call_id", callID).Str("peer_jid", s.names.jid(peerJID)).Str("direction", "outgoing").Msg("call session created")
 	return s
 }
 
 // NewIncomingSession starts an incoming call session in the Ringing phase.
 func NewIncomingSession(callID string, peerJID, callCreator types.JID, opts ...Option) *CallSession {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/src/voip/session.rs#L56-L65
+	cfg := resolveConfig(opts)
 	s := &CallSession{
 		CallID:      callID,
 		PeerJID:     peerJID,
 		CallCreator: callCreator,
 		Direction:   CallDirectionIncoming,
 		phase:       CallPhaseRinging,
-		log:         resolveConfig(opts).log,
+		log:         cfg.log,
+		names:       cfg.names,
 	}
-	s.log.Debug().Str("call_id", callID).Str("peer_jid", peerJID.String()).Str("direction", "incoming").Msg("call session created")
+	s.log.Debug().Str("call_id", callID).Str("peer_jid", s.names.jid(peerJID)).Str("direction", "incoming").Msg("call session created")
 	return s
 }
 
@@ -247,7 +252,8 @@ func (p *MediaPipeline) installRecvKeys(recvKeys srtp.E2eSrtpKeys) {
 // the self LID, recv keys from the peer LID (an interop-load-bearing convention).
 func NewMediaPipeline(callKey []byte, selfJID, peerJID string, ssrc, samplesPerPacket uint32, opts ...Option) (*MediaPipeline, error) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/src/voip/session.rs#L118-L133
-	log := resolveConfig(opts).log
+	cfg := resolveConfig(opts)
+	log := cfg.log
 	sendKeys, err := srtp.DeriveE2eKeys(callKey, rtp.FormatE2ESrtpParticipantID(selfJID))
 	if err != nil {
 		log.Debug().Err(err).Str("participant", "self").Msg("media pipeline: derive E2E keys failed")
@@ -258,7 +264,7 @@ func NewMediaPipeline(callKey []byte, selfJID, peerJID string, ssrc, samplesPerP
 		log.Debug().Err(err).Str("participant", "peer").Msg("media pipeline: derive E2E keys failed")
 		return nil, err
 	}
-	log.Debug().Str("self_jid", selfJID).Str("peer_jid", peerJID).Uint32("ssrc", ssrc).
+	log.Debug().Str("self_jid", cfg.names.text(selfJID)).Str("peer_jid", cfg.names.text(peerJID)).Uint32("ssrc", ssrc).
 		Uint32("samples_per_packet", samplesPerPacket).Int("warp_mi_tag_len", srtp.WarpMITagLen).
 		Msg("media pipeline initialized")
 	return &MediaPipeline{

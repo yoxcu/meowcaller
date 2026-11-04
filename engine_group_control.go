@@ -353,7 +353,7 @@ func (e *engine) distributeRequestedGroupEpoch(ctx context.Context, update group
 		ciphertext, encType, _, err := encryptCallKeyForDevice(ctx, e.c.wa, recipient, rawKey)
 		if err != nil {
 			clear(rawKey)
-			return fmt.Errorf("meowcaller: encrypt group epoch for %s: %w", recipient, err)
+			return fmt.Errorf("meowcaller: encrypt group epoch for %s: %w", e.c.names.jid(recipient), err)
 		}
 		node, err := signaling.BuildGroupEncRekey(signaling.GroupEncRekeyParams{
 			CallID: update.CallID, To: recipient, CallCreator: update.CallCreator,
@@ -373,7 +373,7 @@ func (e *engine) distributeRequestedGroupEpoch(ctx context.Context, update group
 		if err := e.transmitCallNode(ctx, node); err != nil {
 			fanoutErrors = append(
 				fanoutErrors,
-				fmt.Errorf("meowcaller: send group epoch to %s: %w", recipients[i], err),
+				fmt.Errorf("meowcaller: send group epoch to %s: %w", e.c.names.jid(recipients[i]), err),
 			)
 		}
 	}

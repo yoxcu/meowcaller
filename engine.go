@@ -419,18 +419,18 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	if self.IsEmpty() {
 		return nil, errors.New("meowcaller: no own LID on this session")
 	}
-	peerLID, err := resolvePeerLID(ctx, cli, target)
+	peerLID, err := resolvePeerLID(ctx, cli, target, e.c.names)
 	if err != nil {
 		return nil, err
 	}
-	e.c.log.Info().Str("peer_lid", peerLID.String()).Str("self_lid", self.String()).Msg("resolved peer LID")
+	e.c.log.Info().Str("peer_lid", e.c.names.jid(peerLID)).Str("self_lid", e.c.names.jid(self)).Msg("resolved peer LID")
 
 	devices, err := cli.GetUserDevices(ctx, []types.JID{peerLID})
 	if err != nil {
 		return nil, fmt.Errorf("device discovery: %w", err)
 	}
 	if len(devices) == 0 {
-		return nil, fmt.Errorf("peer %s has no devices (unreachable / not on WhatsApp)", peerLID)
+		return nil, fmt.Errorf("peer %s has no devices (unreachable / not on WhatsApp)", e.c.names.jid(peerLID))
 	}
 
 	var callKey [32]byte
@@ -442,7 +442,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	for _, dev := range devices {
 		ct, encType, ni, err := encryptCallKeyForDevice(ctx, cli, dev, callKey[:])
 		if err != nil {
-			return nil, fmt.Errorf("encrypt callKey for %s: %w", dev, err)
+			return nil, fmt.Errorf("encrypt callKey for %s: %w", e.c.names.jid(dev), err)
 		}
 		needIdentity = needIdentity || ni
 		deviceKeys = append(deviceKeys, signaling.OfferDeviceKey{DeviceJid: dev, Ciphertext: ct, EncType: encType})
@@ -791,10 +791,10 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
 	e.mu.Unlock()
 	if rekeyPeer != nil {
 		if err := rekeyPeer(peerLID); err != nil {
-			e.c.log.Warn().Err(err).Str("call_id", callID).Str("peer_lid", peerLID).
+			e.c.log.Warn().Err(err).Str("call_id", callID).Str("peer_lid", e.c.names.text(peerLID)).
 				Msg("failed to rekey media to relay-elected peer")
 		} else {
-			e.c.log.Info().Str("call_id", callID).Str("peer_lid", peerLID).
+			e.c.log.Info().Str("call_id", callID).Str("peer_lid", e.c.names.text(peerLID)).
 				Msg("rekeyed media to relay-elected peer")
 		}
 	}
@@ -860,7 +860,7 @@ func (e *engine) onPreAccept(ev *events.CallPreAccept) {
 	}
 	e.c.log.Info().
 		Str("call_id", ev.CallID).
-		Str("from", ev.From.String()).
+		Str("from", e.c.names.jid(ev.From)).
 		Str("platform", ev.RemotePlatform).
 		Msg("peer preaccepted outgoing call")
 	e.c.diag.Emit("meta", map[string]any{
@@ -887,7 +887,7 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 		if m.call != nil {
 			m.call.markPeerAccepted()
 		}
-		e.c.log.Info().Str("call_id", ev.CallID).Str("from", ev.From.String()).Msg("participant accepted group call")
+		e.c.log.Info().Str("call_id", ev.CallID).Str("from", e.c.names.jid(ev.From)).Msg("participant accepted group call")
 		e.maybeStartMedia(ev.CallID)
 		return
 	}
@@ -911,9 +911,9 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 	e.mu.Unlock()
 	if rekeyPeer != nil {
 		if err := rekeyPeer(answeringPeer); err != nil {
-			e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Str("peer_lid", answeringPeer).Msg("failed to rekey media to answering device")
+			e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Str("peer_lid", e.c.names.text(answeringPeer)).Msg("failed to rekey media to answering device")
 		} else {
-			e.c.log.Info().Str("call_id", ev.CallID).Str("peer_lid", answeringPeer).Msg("rekeyed media to answering device")
+			e.c.log.Info().Str("call_id", ev.CallID).Str("peer_lid", e.c.names.text(answeringPeer)).Msg("rekeyed media to answering device")
 		}
 	}
 	if m.call != nil && m.call.State() < CallPhaseConnecting {
@@ -924,7 +924,7 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 	}
 	e.c.log.Info().
 		Str("call_id", ev.CallID).
-		Str("from", ev.From.String()).
+		Str("from", e.c.names.jid(ev.From)).
 		Str("platform", ev.RemotePlatform).
 		Bool("video", m.localVideo || m.remoteVideo).
 		Msg("peer accepted outgoing call")
@@ -987,7 +987,7 @@ func (e *engine) onReject(ev *events.CallReject) {
 	if group {
 		e.c.log.Info().
 			Str("call_id", ev.CallID).
-			Str("from", ev.From.String()).
+			Str("from", e.c.names.jid(ev.From)).
 			Msg("group participant rejected call; the call goes on")
 		e.c.diag.Emit("meta", map[string]any{
 			"event": "group_participant_reject", "call_id": ev.CallID, "from": ev.From.String(),
@@ -996,7 +996,7 @@ func (e *engine) onReject(ev *events.CallReject) {
 	}
 	e.c.log.Info().
 		Str("call_id", ev.CallID).
-		Str("from", ev.From.String()).
+		Str("from", e.c.names.jid(ev.From)).
 		Msg("peer rejected call")
 	e.c.diag.Emit("meta", map[string]any{
 		"event": "peer_reject", "call_id": ev.CallID, "from": ev.From.String(),
@@ -1406,7 +1406,7 @@ func (e *engine) installCallAckHook() error {
 
 // parseCallTarget turns a CLI-style target into a JID. A string with '@' is a real JID
 // (a LID to call directly, or a phone JID to resolve); a bare string is a phone number.
-func parseCallTarget(target string) (types.JID, error) {
+func parseCallTarget(target string, names jidNames) (types.JID, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return types.EmptyJID, errors.New("empty call target")
@@ -1414,7 +1414,7 @@ func parseCallTarget(target string) (types.JID, error) {
 	if strings.ContainsRune(target, '@') {
 		jid, err := types.ParseJID(target)
 		if err != nil {
-			return types.EmptyJID, fmt.Errorf("parse target JID %q: %w", target, err)
+			return types.EmptyJID, fmt.Errorf("parse target JID %q: %w", names.text(target), err)
 		}
 		// c.us is the legacy phone-number spelling still commonly used by
 		// integrations. Call signaling resolves phone peers through the modern
@@ -1430,9 +1430,10 @@ func parseCallTarget(target string) (types.JID, error) {
 
 // resolvePeerLID turns a target (phone number, phone JID, or @lid JID) into the peer's
 // LID — the address the call's E2E keys and SSRCs derive from. A LID is used directly;
-// a phone JID is mapped via the LID store, seeded by a usync query if not cached.
-func resolvePeerLID(ctx context.Context, cli *whatsmeow.Client, target string) (types.JID, error) {
-	jid, err := parseCallTarget(target)
+// a phone JID is mapped via the LID store, seeded by a usync query if not cached. Its
+// errors name the target through names.
+func resolvePeerLID(ctx context.Context, cli *whatsmeow.Client, target string, names jidNames) (types.JID, error) {
+	jid, err := parseCallTarget(target, names)
 	if err != nil {
 		return types.EmptyJID, err
 	}
@@ -1444,7 +1445,7 @@ func resolvePeerLID(ctx context.Context, cli *whatsmeow.Client, target string) (
 	}
 	info, err := cli.GetUserInfo(ctx, []types.JID{jid})
 	if err != nil {
-		return types.EmptyJID, fmt.Errorf("usync %s: %w", jid.User, err)
+		return types.EmptyJID, fmt.Errorf("usync %s: %w", names.user(jid), err)
 	}
 	for _, ui := range info {
 		if !ui.LID.IsEmpty() {
@@ -1454,7 +1455,7 @@ func resolvePeerLID(ctx context.Context, cli *whatsmeow.Client, target string) (
 	if lid, err := cli.Store.LIDs.GetLIDForPN(ctx, jid); err == nil && !lid.IsEmpty() {
 		return lid, nil
 	}
-	return types.EmptyJID, fmt.Errorf("usync returned no LID for %s (peer unreachable or not on WhatsApp)", jid.User)
+	return types.EmptyJID, fmt.Errorf("usync returned no LID for %s (peer unreachable or not on WhatsApp)", names.user(jid))
 }
 
 // callKeyPlaintext wraps the raw callKey as the Signal message body

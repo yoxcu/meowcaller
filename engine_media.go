@@ -252,8 +252,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}
 
 	log.Info().
-		Str("self_lid", selfLID).
-		Str("peer_lid", peerLID).
+		Str("self_lid", e.c.names.text(selfLID)).
+		Str("peer_lid", e.c.names.text(peerLID)).
 		Str("ssrc", fmt.Sprintf("0x%08x", ssrc)).
 		Str("video_ssrc", fmt.Sprintf("0x%08x", videoSelfSsrc)).
 		Str("app_data_ssrc", fmt.Sprintf("0x%08x", appDataSelfSsrc)).
@@ -283,7 +283,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			func() participantAudioDecoder {
 				return mlow.NewMlowDecoder(mlow.WithLogger(log))
 			},
-			WithLogger(log),
+			WithLogger(log), WithJIDFormatter(e.c.names),
 		)
 		if err != nil {
 			return err
@@ -431,7 +431,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 		}
 	}()
-	txPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, ssrc, FrameSamples, WithLogger(log))
+	txPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, ssrc, FrameSamples, WithLogger(log), WithJIDFormatter(e.c.names))
 	if err != nil {
 		return err
 	}
@@ -644,7 +644,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 
 	// Video send: a second WARP pipeline on our video SSRC, registered on the call so
 	// Call.SendVideoFrame can push encoded H.264 to the relay. Cleared when the loop exits.
-	txVideoPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, videoSelfSsrc, FrameSamples, WithLogger(log))
+	txVideoPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, videoSelfSsrc, FrameSamples, WithLogger(log), WithJIDFormatter(e.c.names))
 	if err != nil {
 		return err
 	}
@@ -663,7 +663,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		ch: ch, ssrc: videoSelfSsrc, callID: callID, keyframeRequired: true,
 		log: log, diag: e.c.diag,
 	}
-	txAppDataPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, appDataSelfSsrc, FrameSamples, WithLogger(log))
+	txAppDataPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, appDataSelfSsrc, FrameSamples, WithLogger(log), WithJIDFormatter(e.c.names))
 	if err != nil {
 		return err
 	}

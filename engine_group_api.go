@@ -83,7 +83,7 @@ func (e *engine) inviteParticipant(ctx context.Context, callID, target string) e
 	if err := e.requireRawCallAdapter(); err != nil {
 		return err
 	}
-	targetLID, err := resolvePeerLID(ctx, e.c.wa, target)
+	targetLID, err := resolvePeerLID(ctx, e.c.wa, target, e.c.names)
 	if err != nil {
 		return err
 	}
@@ -124,7 +124,7 @@ func (e *engine) ringParticipant(ctx context.Context, callID, target string) err
 	if err := e.requireRawCallAdapter(); err != nil {
 		return err
 	}
-	targetLID, err := resolvePeerLID(ctx, e.c.wa, target)
+	targetLID, err := resolvePeerLID(ctx, e.c.wa, target, e.c.names)
 	if err != nil {
 		return err
 	}
@@ -251,7 +251,7 @@ func (e *engine) discoverTargetDevices(ctx context.Context, target types.JID) ([
 		return nil, fmt.Errorf("meowcaller: call invite device discovery: %w", err)
 	}
 	if len(devices) == 0 {
-		return nil, fmt.Errorf("meowcaller: call invite target %s has no devices", target)
+		return nil, fmt.Errorf("meowcaller: call invite target %s has no devices", e.c.names.jid(target))
 	}
 	return devices, nil
 }
@@ -265,7 +265,7 @@ func (e *engine) resolveGroupTargets(
 	selected := make([]types.JID, 0, len(targets))
 	seen := make(map[types.JID]struct{}, len(targets))
 	for i, target := range targets {
-		participant, err := resolvePeerLID(ctx, e.c.wa, target)
+		participant, err := resolvePeerLID(ctx, e.c.wa, target, e.c.names)
 		if err != nil {
 			return nil, fmt.Errorf("meowcaller: resolve group target %d: %w", i, err)
 		}
@@ -309,7 +309,7 @@ func (e *engine) discoverGroupParticipants(
 		user = user.ToNonAD()
 		userDevices := byUser[user]
 		if len(userDevices) == 0 {
-			return nil, fmt.Errorf("meowcaller: participant %s has no reachable devices", user)
+			return nil, fmt.Errorf("meowcaller: participant %s has no reachable devices", e.c.names.jid(user))
 		}
 		participant := signaling.GroupCallParticipant{JID: user}
 		for _, device := range userDevices {
@@ -496,7 +496,7 @@ func (e *engine) controlWaitingParticipant(
 	if err != nil {
 		return err
 	}
-	jid, err := parseCallTarget(user)
+	jid, err := parseCallTarget(user, e.c.names)
 	if err != nil {
 		return err
 	}

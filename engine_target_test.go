@@ -7,11 +7,11 @@ import (
 )
 
 func TestParseCallTargetNormalizesLegacyPhoneJID(t *testing.T) {
-	legacy, err := parseCallTarget("5491162502232@c.us")
+	legacy, err := parseCallTarget("5491162502232@c.us", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	modern, err := parseCallTarget("5491162502232@s.whatsapp.net")
+	modern, err := parseCallTarget("5491162502232@s.whatsapp.net", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

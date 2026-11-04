@@ -116,6 +116,7 @@ type participantReceiveRegistry struct {
 	installedEpoch   installedGroupRawEpoch
 	hasEpoch         bool
 	log              zerolog.Logger
+	names            jidNames
 }
 
 func newParticipantReceiveRegistry(
@@ -132,6 +133,7 @@ func newParticipantReceiveRegistry(
 			return mlow.NewMlowDecoder()
 		}
 	}
+	cfg := resolveConfig(opts)
 	r := &participantReceiveRegistry{
 		callID:         callID,
 		callKey:        append([]byte(nil), callKey...),
@@ -145,7 +147,8 @@ func newParticipantReceiveRegistry(
 		byAppDataSSRC:  make(map[uint32]*participantAudioReceiver),
 		bySRTCPSSRC:    make(map[uint32]*participantAudioReceiver),
 		pendingEpochs:  make(map[uint32][]byte),
-		log:            resolveConfig(opts).log,
+		log:            cfg.log,
+		names:          cfg.names,
 	}
 	peerJID, err := types.ParseJID(peerLID)
 	if err != nil {
@@ -182,15 +185,15 @@ func (r *participantReceiveRegistry) newReceiver(userJID, deviceJID types.JID, p
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: derive participant app-data SSRC: %w", err)
 	}
-	pipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), ssrc, FrameSamples, WithLogger(r.log))
+	pipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), ssrc, FrameSamples, WithLogger(r.log), WithJIDFormatter(r.names))
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: create participant receive pipeline: %w", err)
 	}
-	videoPipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), videoSSRC, FrameSamples, WithLogger(r.log))
+	videoPipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), videoSSRC, FrameSamples, WithLogger(r.log), WithJIDFormatter(r.names))
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: create participant video receive pipeline: %w", err)
 	}
-	appDataPipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), appDataSSRC, FrameSamples, WithLogger(r.log))
+	appDataPipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), appDataSSRC, FrameSamples, WithLogger(r.log), WithJIDFormatter(r.names))
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: create participant app-data receive pipeline: %w", err)
 	}
@@ -300,7 +303,7 @@ func (r *participantReceiveRegistry) prepareGroupUpdateLocked(
 			hasConnectedRemotePID = true
 			if _, exists := prepared.byDeviceID[participantID]; exists {
 				prepared.clear(true)
-				return nil, fmt.Errorf("meowcaller: duplicate group participant device %s", participantID)
+				return nil, fmt.Errorf("meowcaller: duplicate group participant device %s", r.names.text(participantID))
 			}
 			receiver := r.byDeviceID[participantID]
 			if receiver == nil {
@@ -865,7 +868,7 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 	if !ok {
 		r.log.Debug().
 			Uint32("ssrc", header.Ssrc).
-			Str("participant_id", receiver.participantID).
+			Str("participant_id", r.names.text(receiver.participantID)).
 			Msg("participant audio failed authentication")
 		return decodedParticipantAudio{}, false
 	}
