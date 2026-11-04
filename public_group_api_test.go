@@ -315,21 +315,21 @@ func TestGroupCallBoundErrors(t *testing.T) {
 		}
 		return out
 	}
-	if MinGroupCallTargets != 2 || MaxGroupCallTargets != 31 ||
-		ErrGroupTooLarge.Error() != "meowcaller: group call supports at most 31 remote targets" {
-		t.Fatalf("bound %d..%d, %q", MinGroupCallTargets, MaxGroupCallTargets, ErrGroupTooLarge)
+	if minGroupCallTargets != 2 || MaxGroupCallTargets != 31 ||
+		errGroupTooLarge.Error() != "meowcaller: group call supports at most 31 remote targets" {
+		t.Fatalf("bound %d..%d, %q", minGroupCallTargets, MaxGroupCallTargets, errGroupTooLarge)
 	}
-	for n, want := range map[int]error{0: ErrGroupTooSmall, 1: ErrGroupTooSmall, 32: ErrGroupTooLarge} {
+	for n, want := range map[int]error{0: errGroupTooSmall, 1: errGroupTooSmall, 32: errGroupTooLarge} {
 		if _, err := c.GroupCallWithOptions(context.Background(), targets(n), GroupCallOptions{}); !errors.Is(err, want) {
 			t.Errorf("%d targets: err = %v, want %v", n, err, want)
 		}
 	}
 	// A target listed twice counts once.
 	twice := append(targets(1), targets(1)...)
-	if _, err := c.GroupCallWithOptions(context.Background(), twice, GroupCallOptions{}); !errors.Is(err, ErrGroupTooSmall) {
-		t.Errorf("one target twice: err = %v, want ErrGroupTooSmall", err)
+	if _, err := c.GroupCallWithOptions(context.Background(), twice, GroupCallOptions{}); !errors.Is(err, errGroupTooSmall) {
+		t.Errorf("one target twice: err = %v, want errGroupTooSmall", err)
 	}
-	for _, n := range []int{MinGroupCallTargets, MaxGroupCallTargets} {
+	for _, n := range []int{minGroupCallTargets, MaxGroupCallTargets} {
 		selected, err := c.eng.resolveGroupTargets(context.Background(), targets(n), self)
 		if err != nil || len(selected) != n {
 			t.Errorf("%d targets: %d selected, err = %v", n, len(selected), err)
