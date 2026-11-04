@@ -604,3 +604,40 @@ func TestFinishCallClosesAttachedAudioDevices(t *testing.T) {
 		t.Fatalf("audio sink close count = %d, want 1", sink.closeCount)
 	}
 }
+
+func TestEndLocallySendsNothing(t *testing.T) {
+	// The engine has no whatsmeow client: a direct SendNode (preaccept, accept,
+	// relaylatency) would panic, and sendCallNode records everything else.
+	c := &Client{}
+	c.eng = newEngine(c)
+	eng := c.eng
+	call := &Call{eng: eng, id: "CID", peer: peerJID(), phase: CallPhaseRinging}
+	cancelled := false
+	eng.calls["CID"] = &engineCall{call: call, direction: CallDirectionIncoming, from: peerJID(),
+		creator: creatorJID(), cancel: func() { cancelled = true }}
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	var reasons []string
+	call.OnEnd(func(r string) { reasons = append(reasons, r) })
+
+	call.EndLocally("answered elsewhere")
+	call.EndLocally("again") // no-op
+	if got := call.State(); got != CallPhaseEnded {
+		t.Fatalf("phase = %d, want Ended", got)
+	}
+	if len(reasons) != 1 || reasons[0] != "answered elsewhere" {
+		t.Fatalf("OnEnd reasons = %q", reasons)
+	}
+	if !cancelled || eng.lookup("CID") != nil {
+		t.Fatalf("media cancelled %v, entry %v: want the call's state gone", cancelled, eng.lookup("CID"))
+	}
+	if err := call.Answer(); err == nil {
+		t.Fatal("Answer of a call ended locally succeeded")
+	}
+	if len(sent) != 0 {
+		t.Fatalf("sent %d stanzas, want none: %v", len(sent), sent)
+	}
+}
