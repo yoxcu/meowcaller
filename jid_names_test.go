@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
-	"github.com/rs/zerolog"
 )
 
 const (
@@ -98,7 +98,16 @@ func jidLogScenario(t *testing.T, names jidNames) []string {
 	if _, err := NewMediaPipeline(make([]byte, 32), lidDevice.String(), pnDevice.String(), 7, FrameSamples, opts...); err != nil {
 		t.Fatalf("NewMediaPipeline: %v", err)
 	}
-	_, err := parseCallTarget(jidTestNumber+".1.2@s.whatsapp.net", names)
+	// The receive registry's media peer, then an <accept>'s from, both phone-number
+	// devices: rtp derives each one's SSRCs from that ID.
+	registry, err := newParticipantReceiveRegistry("CID", make([]byte, 32), lidDevice.String(), pnDevice.String(), nil, opts...)
+	if err != nil {
+		t.Fatalf("newParticipantReceiveRegistry: %v", err)
+	}
+	if err = registry.RekeyFallback(types.NewADJID(jidTestNumber, 0, 2).String()); err != nil {
+		t.Fatalf("RekeyFallback: %v", err)
+	}
+	_, err = parseCallTarget(jidTestNumber+".1.2@s.whatsapp.net", names)
 	if err == nil {
 		t.Fatal("parseCallTarget accepted a malformed JID")
 	}
@@ -117,6 +126,14 @@ var jidLogGolden = []string{
 	`{"level":"debug","call_id":"CID","peer_jid":"15550000001:1@s.whatsapp.net","direction":"outgoing","message":"call session created"}`,
 	`{"level":"debug","call_id":"CID","peer_jid":"15550000001:1@s.whatsapp.net","direction":"incoming","message":"call session created"}`,
 	`{"level":"debug","self_jid":"100000000000001:3@lid","peer_jid":"15550000001:1@s.whatsapp.net","ssrc":7,"samples_per_packet":960,"warp_mi_tag_len":4,"message":"media pipeline initialized"}`,
+	`{"level":"debug","call_id":"CID","lid":"15550000001:1@s.whatsapp.net","stream_count":9,"message":"derived relay stream ssrcs"}`,
+	`{"level":"debug","self_jid":"100000000000001:3@lid","peer_jid":"15550000001:1@s.whatsapp.net","ssrc":882887332,"samples_per_packet":960,"warp_mi_tag_len":4,"message":"media pipeline initialized"}`,
+	`{"level":"debug","self_jid":"100000000000001:3@lid","peer_jid":"15550000001:1@s.whatsapp.net","ssrc":2562646247,"samples_per_packet":960,"warp_mi_tag_len":4,"message":"media pipeline initialized"}`,
+	`{"level":"debug","self_jid":"100000000000001:3@lid","peer_jid":"15550000001:1@s.whatsapp.net","ssrc":1448573226,"samples_per_packet":960,"warp_mi_tag_len":4,"message":"media pipeline initialized"}`,
+	`{"level":"debug","call_id":"CID","lid":"15550000001:2@s.whatsapp.net","stream_count":9,"message":"derived relay stream ssrcs"}`,
+	`{"level":"debug","self_jid":"100000000000001:3@lid","peer_jid":"15550000001:2@s.whatsapp.net","ssrc":597112379,"samples_per_packet":960,"warp_mi_tag_len":4,"message":"media pipeline initialized"}`,
+	`{"level":"debug","self_jid":"100000000000001:3@lid","peer_jid":"15550000001:2@s.whatsapp.net","ssrc":3053356907,"samples_per_packet":960,"warp_mi_tag_len":4,"message":"media pipeline initialized"}`,
+	`{"level":"debug","self_jid":"100000000000001:3@lid","peer_jid":"15550000001:2@s.whatsapp.net","ssrc":2777649653,"samples_per_packet":960,"warp_mi_tag_len":4,"message":"media pipeline initialized"}`,
 	`parse target JID "15550000001.1.2@s.whatsapp.net": unexpected number of dots in JID`,
 }
 
@@ -130,6 +147,7 @@ func TestJIDLogLinesDefaultUnchanged(t *testing.T) {
 func TestJIDLogLinesFormatted(t *testing.T) {
 	masked := strings.NewReplacer(
 		`"15550000001:1@s.whatsapp.net"`, `"masked@s.whatsapp.net"`,
+		`"15550000001:2@s.whatsapp.net"`, `"masked@s.whatsapp.net"`,
 		`"100000000000001:3@lid"`, `"masked@lid"`,
 		`"15550000001.1.2@s.whatsapp.net"`, `"masked-text"`,
 	)
@@ -144,6 +162,32 @@ func TestJIDLogLinesFormatted(t *testing.T) {
 	}
 	if len(got) != len(jidLogGolden) {
 		t.Fatalf("%d lines, want %d", len(got), len(jidLogGolden))
+	}
+}
+
+// TestReceiveRegistryTraceNamesNoPeerNumber: below Debug, rtp also writes a Trace line
+// per derived SSRC that names the participant; with a formatter set it gets no logger
+// for a peer, so a peer named by phone number leaves no number at any level.
+func TestReceiveRegistryTraceNamesNoPeerNumber(t *testing.T) {
+	var buf bytes.Buffer
+	opts := []Option{WithLogger(zerolog.New(&buf).Level(zerolog.TraceLevel)), WithJIDFormatter(jidTestMask)}
+	self := types.JID{User: jidTestLID, Device: 3, Server: types.HiddenUserServer}
+	registry, err := newParticipantReceiveRegistry("CID", make([]byte, 32), self.String(),
+		types.NewADJID(jidTestNumber, 0, 1).String(), nil, opts...)
+	if err != nil {
+		t.Fatalf("newParticipantReceiveRegistry: %v", err)
+	}
+	if err = registry.RekeyFallback(types.NewADJID(jidTestNumber, 0, 2).String()); err != nil {
+		t.Fatalf("RekeyFallback: %v", err)
+	}
+	if err = registry.ApplyGroupRawEpoch(2, make([]byte, 32)); err != nil {
+		t.Fatalf("ApplyGroupRawEpoch: %v", err)
+	}
+	if strings.Contains(buf.String(), jidTestNumber) || strings.Contains(buf.String(), jidTestLID) {
+		t.Fatalf("registry lines name a raw JID:\n%s", buf.String())
+	}
+	if got := strings.Count(buf.String(), `"lid":"masked@s.whatsapp.net","stream_count":9,"message":"derived relay stream ssrcs"`); got != 2 {
+		t.Fatalf("%d formatted relay stream lines, want 2:\n%s", got, buf.String())
 	}
 }
 
@@ -166,6 +210,7 @@ var jidFormattedSites = map[string]int{
 	"engine_group_control.go distributeRequestedGroupEpoch: e.c.names.jid(recipients[i])": 1,
 	"engine_media.go runMedia: e.c.names.text(selfLID)":                                   1,
 	"engine_media.go runMedia: e.c.names.text(peerLID)":                                   1,
+	"group_media_receive.go newReceiver: r.names.text(participantID)":                     1,
 	"group_media_receive.go prepareGroupUpdateLocked: r.names.text(participantID)":        1,
 	"group_media_receive.go DecodeAudio: r.names.text(receiver.participantID)":            1,
 	"session.go NewOutgoingSession: s.names.jid(peerJID)":                                 1,
@@ -175,11 +220,10 @@ var jidFormattedSites = map[string]int{
 }
 
 // participantIDReason covers rtp's and srtp's own Debug/Trace lines. They take no
-// formatter: the participant ID is the SSRC and key derivation input, formatted from a
-// device LID (ours, the 1:1 peer's, or a roster device's: a roster names devices by
-// LID and carries the PN apart, as user_pn), and an ID that is no LID would derive
-// keys the peer does not use.
-const participantIDReason = "a participant ID: a device LID, the SSRC/key derivation input"
+// formatter and print the participant ID raw, which for a peer can be a phone-number
+// device. They log only with a logger, and jidLoggedDerivations lists every call that
+// hands them one.
+const participantIDReason = "printed raw, only with a logger: see jidLoggedDerivations"
 
 // jidUnformattedSites are the JID-bearing arguments that are not formatted, each with
 // the reason it is no phone number or group ID in a log.
@@ -194,6 +238,25 @@ var jidUnformattedSites = map[string]string{
 	"srtp/sframe.go DeriveE2eSframeKeyForParticipant: participantID": participantIDReason,
 	"srtp/sframe.go NewSframeSession: peerID":                        participantIDReason,
 	"srtp/sframe.go NewSframeSession: selfID":                        participantIDReason,
+}
+
+const (
+	ownLIDReason  = "our own LID (Store.GetLID)"
+	peerLogReason = "a peer's ID: peerLog gives no logger once a formatter is set, and newReceiver writes rtp's Debug line itself"
+)
+
+// jidLoggedDerivations are the calls from this package into rtp and srtp that pass a
+// logger, keyed "file function: callee(participant ID argument, logger argument)", each
+// with the reason the participant ID those lines print is no phone number.
+var jidLoggedDerivations = map[string]string{
+	"engine_media.go runMedia: rtp.DeriveWasmParticipantSsrc(selfParticipantID, log)":                                        ownLIDReason,
+	"engine_media.go runMedia: rtp.DeriveWasmRelayStreamSsrcs(selfParticipantID, log)":                                       ownLIDReason,
+	"group_media_receive.go newReceiver: rtp.DeriveWasmRelayStreamSsrcs(participantID, r.peerLog())":                         peerLogReason,
+	"group_media_receive.go newReceiver: rtp.DeriveWasmParticipantSsrc(participantID, r.peerLog())":                          peerLogReason,
+	"group_media_receive.go attachSendPipeline: srtp.DeriveE2eKeysFromRaw(r.selfID, r.log)":                                  ownLIDReason,
+	"group_media_receive.go attachSRTCPSender: srtp.DeriveE2eSRTCPKeysFromRaw(r.selfID, r.log)":                              ownLIDReason,
+	"group_media_receive.go prepareGroupRawEpochLocked: srtp.DeriveE2eSRTCPKeysFromRaw(r.selfID, r.log)":                     ownLIDReason,
+	"group_media_receive.go prepareGroupRawEpochLocked: srtp.DeriveE2eSRTCPKeysFromRaw(receiver.participantID, r.peerLog())": peerLogReason,
 }
 
 var (
@@ -314,4 +377,75 @@ func isJIDNamesCall(arg ast.Expr, text func(ast.Node) string) bool {
 		return text(sel.X) == "names" || strings.HasSuffix(text(sel.X), ".names")
 	}
 	return false
+}
+
+// TestJIDLoggedDerivations finds every call from this package into rtp or srtp that
+// passes a logger together with a JID-like argument, and requires each to be listed in
+// jidLoggedDerivations: those packages print the participant ID raw, so a new call that
+// hands them a logger fails here until its ID is shown to be no phone number.
+func TestJIDLoggedDerivations(t *testing.T) {
+	loggerArg := regexp.MustCompile(`(?i)(^|\.)(log|peerLog\(\))$`)
+	found := map[string]bool{}
+	fset := token.NewFileSet()
+	paths, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := parser.ParseFile(fset, path, src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := func(n ast.Node) string {
+			return string(src[fset.Position(n.Pos()).Offset:fset.Position(n.End()).Offset])
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || len(call.Args) < 2 {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || (text(sel.X) != "rtp" && text(sel.X) != "srtp") {
+					return true
+				}
+				logger := text(call.Args[len(call.Args)-1])
+				if !loggerArg.MatchString(logger) {
+					return true
+				}
+				var ids []string
+				for _, arg := range call.Args[:len(call.Args)-1] {
+					if expr := text(arg); jidArgPattern.MatchString(expr) && !notJIDArg.MatchString(expr) {
+						ids = append(ids, expr)
+					}
+				}
+				if len(ids) == 0 {
+					return true
+				}
+				key := path + " " + fn.Name.Name + ": " + text(call.Fun) + "(" + strings.Join(append(ids, logger), ", ") + ")"
+				if _, listed := jidLoggedDerivations[key]; !listed {
+					t.Errorf("%s: %s hands rtp/srtp a logger with a participant ID: list it in jidLoggedDerivations or pass none",
+						fset.Position(call.Pos()), key)
+				}
+				found[key] = true
+				return true
+			})
+		}
+	}
+	for key := range jidLoggedDerivations {
+		if !found[key] {
+			t.Errorf("jidLoggedDerivations lists %q, which no longer exists", key)
+		}
+	}
 }

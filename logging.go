@@ -43,9 +43,11 @@ func WithDiagnostics(rec *diag.Recorder) Option {
 // WithJIDFormatter sets how JIDs are written into log lines and into the errors the
 // library returns, for an integrator whose logs must not carry phone numbers or group
 // IDs. Without it every site writes what it always wrote: the JID's text, or only its
-// user part where a message names a user. Not affected: the rtp and srtp packages'
-// own lines, which name a participant only by its device LID (the key derivation
-// input), and the diag recorder, which records raw values by design.
+// user part where a message names a user. The rtp and srtp packages take no
+// formatter and print a participant ID raw: with one set, they get no logger for a
+// peer's ID (their per-SSRC Trace lines are dropped) and this package writes their
+// Debug line itself. Not affected: the diag recorder, which records raw values by
+// design.
 func WithJIDFormatter(f func(types.JID) string) Option {
 	return func(c *config) { c.names = f }
 }
