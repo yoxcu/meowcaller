@@ -29,6 +29,12 @@ func (e *engine) onUnknownCallEvent(node *waBinary.Node) {
 		}
 		update := groupCallUpdateFromSignaling(*parsed)
 		if e.applyGroupUpdate(update) && update.RekeyRequested {
+			if e.isUnansweredGroupInvite(update.CallID) {
+				// A preaccepted invite is no member yet: keying the call from here
+				// would replace the epoch its real participants use.
+				e.c.log.Debug().Str("call_id", update.CallID).Msg("group rekey request ignored until Answer")
+				return
+			}
 			if fanoutErr := e.distributeRequestedGroupEpoch(context.Background(), update); fanoutErr != nil {
 				e.c.log.Warn().Err(fanoutErr).Str("call_id", update.CallID).Msg("group rekey fanout failed")
 			}
@@ -147,6 +153,15 @@ func callControlParticipant(envelope *signaling.CallControlEnvelope) types.JID {
 		return envelope.Participant.ToNonAD()
 	}
 	return envelope.From.ToNonAD()
+}
+
+// isUnansweredGroupInvite reports whether callID is an incoming group call that Answer
+// has not accepted yet.
+func (e *engine) isUnansweredGroupInvite(callID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.calls[callID]
+	return m != nil && m.unansweredGroupInvite()
 }
 
 func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {

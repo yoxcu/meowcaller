@@ -39,12 +39,18 @@ type videoReceiveState struct {
 }
 
 // maybeStartMedia launches the media loop for callID once both the callKey and the relay
-// endpoint are known. It is idempotent — the loop starts exactly once per call.
+// endpoint are known, and for an incoming group call once it is answered. It is
+// idempotent — the loop starts exactly once per call.
 func (e *engine) maybeStartMedia(callID string) {
 	e.mu.Lock()
 	m := e.calls[callID]
 	if m == nil || m.started {
 		e.mu.Unlock()
+		return
+	}
+	if m.unansweredGroupInvite() {
+		e.mu.Unlock()
+		e.c.log.Debug().Str("call_id", callID).Msg("group media waits for Answer")
 		return
 	}
 	if m.group && (!m.hasGroupEpoch || len(m.groupRawEpoch) != 32 ||

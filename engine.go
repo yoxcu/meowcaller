@@ -76,6 +76,16 @@ type engineCall struct {
 
 	// The callee <accept> is deferred until the caller's <mute_v2> arrives.
 	acceptPending bool
+	// answered is set by Answer. An incoming group call is preaccepted when its offer
+	// arrives; until Answer it stays inert (no media, no key epoch of ours), so an
+	// integrator that never answers leaves it ringing instead of half joined.
+	answered bool
+}
+
+// unansweredGroupInvite reports whether m is an incoming group call that Answer has
+// not accepted yet. The caller holds e.mu.
+func (m *engineCall) unansweredGroupInvite() bool {
+	return m.group && m.direction == CallDirectionIncoming && !m.answered
 }
 
 // newEngine creates the engine for a Client.
@@ -677,12 +687,17 @@ func (e *engine) answer(c *Call) error {
 		if err = e.transmitCallNode(context.Background(), accept); err != nil {
 			return fmt.Errorf("meowcaller: send group accept: %w", err)
 		}
+		e.mu.Lock()
+		m.answered = true
+		e.mu.Unlock()
 		c.setPhase(CallPhaseConnecting)
 		e.maybeStartMedia(c.id)
 		return nil
 	}
 	e.mu.Lock()
 	m.acceptPending = true
+	// A 1:1 call turns into a group call when the peer adds someone; it was answered.
+	m.answered = true
 	e.mu.Unlock()
 
 	c.setPhase(CallPhaseConnecting)
