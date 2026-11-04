@@ -625,3 +625,32 @@ func TestGroupParticipantRejectKeepsCall(t *testing.T) {
 		t.Fatal("one member's reject removed the group call")
 	}
 }
+
+func TestGroupRejectEndsOnlyAnUnansweredIncomingCall(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		answered bool
+		wantEnd  bool
+	}{
+		{"unanswered incoming", false, true},
+		{"answered incoming", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, call, _ := testGroupEngine("GROUP")
+			eng.calls["GROUP"].direction = CallDirectionIncoming
+			eng.calls["GROUP"].answered = tc.answered
+			ended := false
+			call.OnEnd(func(string) { ended = true })
+
+			eng.onReject(&events.CallReject{BasicCallMeta: types.BasicCallMeta{
+				CallID: "GROUP", From: types.NewADJID("200", 0, 3),
+			}})
+			eng.mu.Lock()
+			_, exists := eng.calls["GROUP"]
+			eng.mu.Unlock()
+			if ended != tc.wantEnd || exists == tc.wantEnd {
+				t.Fatalf("ended = %v, entry kept = %v; want ended = %v", ended, exists, tc.wantEnd)
+			}
+		})
+	}
+}

@@ -991,9 +991,12 @@ func (e *engine) onReject(ev *events.CallReject) {
 		return
 	}
 	e.mu.Lock()
-	group := m.group
+	// A member's decline leaves a group call we are in, ours or answered, running. An
+	// incoming one that still rings ends as a 1:1 call does: the decline is likely our
+	// own other device's.
+	member := m.group && !m.unansweredGroupInvite()
 	e.mu.Unlock()
-	if group {
+	if member {
 		e.c.log.Info().
 			Str("call_id", ev.CallID).
 			Str("from", e.c.names.jid(ev.From)).
