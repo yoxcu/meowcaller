@@ -973,10 +973,25 @@ func preferQualifiedPeer(current string, signaled types.JID) string {
 	return signaled.String()
 }
 
-// onReject tears down an outgoing call when the peer declines it.
+// onReject tears down an outgoing call when the peer declines it. In a group call one
+// member's decline ends nothing: the others may still answer, and a call nobody
+// answers ends at the integrator's timeout (or at a terminate).
 func (e *engine) onReject(ev *events.CallReject) {
 	m := e.lookup(ev.CallID)
 	if m == nil {
+		return
+	}
+	e.mu.Lock()
+	group := m.group
+	e.mu.Unlock()
+	if group {
+		e.c.log.Info().
+			Str("call_id", ev.CallID).
+			Str("from", ev.From.String()).
+			Msg("group participant rejected call; the call goes on")
+		e.c.diag.Emit("meta", map[string]any{
+			"event": "group_participant_reject", "call_id": ev.CallID, "from": ev.From.String(),
+		})
 		return
 	}
 	e.c.log.Info().
