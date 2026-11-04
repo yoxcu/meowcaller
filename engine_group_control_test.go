@@ -376,7 +376,7 @@ func TestUnansweredGroupInviteSendsNoRekey(t *testing.T) {
 		t.Fatalf("roster transaction = %d, want 2 (the update still applies)", state.TransactionID)
 	}
 	if len(*sent) != 0 || strings.Contains(buf.String(), "group rekey fanout failed") ||
-		!strings.Contains(buf.String(), "group rekey request ignored until Answer") {
+		!strings.Contains(buf.String(), "group rekey request deferred until Answer") {
 		t.Fatalf("unanswered invite: %d nodes sent, log:\n%s", len(*sent), buf)
 	}
 
@@ -392,12 +392,45 @@ func TestUnansweredGroupInviteSendsNoRekey(t *testing.T) {
 	}
 }
 
+func TestGroupRekeyRequestedBeforeAnswerFansOutAtAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		group bool
+	}{
+		{"group invite", true},
+		// The caller adds someone while the 1:1 call still rings at us.
+		{"1:1 call that turns group while ringing", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, call, creator, buf, sent := testGroupInvite()
+			eng.calls["GROUP"].group = tc.group
+			eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "2"))
+			eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "3"))
+			m := eng.calls["GROUP"]
+			if len(*sent) != 0 || m.pendingRekey == nil || m.pendingRekey.TransactionID != 3 ||
+				strings.Contains(buf.String(), "group rekey has no remote connected devices") {
+				t.Fatalf("unanswered call: %d nodes sent, pending %+v, log:\n%s", len(*sent), m.pendingRekey, buf)
+			}
+
+			buf.Reset()
+			if err := call.Answer(); err != nil {
+				t.Fatalf("Answer: %v", err)
+			}
+			// The roster has no other connected device, so the fanout of the kept request
+			// stops with its own error before it encrypts anything.
+			if m.pendingRekey != nil || strings.Count(buf.String(), "group rekey has no remote connected devices") != 1 {
+				t.Fatalf("Answer did not fan out the request once, pending %+v, log:\n%s", m.pendingRekey, buf)
+			}
+		})
+	}
+}
+
 func TestOutgoingGroupCallFansOutRekey(t *testing.T) {
 	eng, _, creator, buf, _ := testGroupInvite()
 	eng.calls["GROUP"].direction = CallDirectionOutgoing
 
 	eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "2"))
-	if strings.Contains(buf.String(), "ignored until Answer") ||
+	if strings.Contains(buf.String(), "deferred until Answer") ||
 		!strings.Contains(buf.String(), "group rekey has no remote connected devices") {
 		t.Fatalf("outgoing group call skipped the fanout, log:\n%s", buf)
 	}
@@ -413,7 +446,7 @@ func TestAnsweredDirectCallThatTurnsGroupFansOutRekey(t *testing.T) {
 	}
 
 	eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "2"))
-	if !eng.calls["GROUP"].group || strings.Contains(buf.String(), "ignored until Answer") ||
+	if !eng.calls["GROUP"].group || strings.Contains(buf.String(), "deferred until Answer") ||
 		!strings.Contains(buf.String(), "group rekey has no remote connected devices") {
 		t.Fatalf("escalated 1:1 call skipped the fanout, log:\n%s", buf)
 	}

@@ -29,15 +29,11 @@ func (e *engine) onUnknownCallEvent(node *waBinary.Node) {
 		}
 		update := groupCallUpdateFromSignaling(*parsed)
 		if e.applyGroupUpdate(update) && update.RekeyRequested {
-			if e.isUnansweredGroupInvite(update.CallID) {
-				// A preaccepted invite is no member yet: keying the call from here
-				// would replace the epoch its real participants use.
-				e.c.log.Debug().Str("call_id", update.CallID).Msg("group rekey request ignored until Answer")
+			if e.deferGroupRekey(update) {
+				e.c.log.Debug().Str("call_id", update.CallID).Msg("group rekey request deferred until Answer")
 				return
 			}
-			if fanoutErr := e.distributeRequestedGroupEpoch(context.Background(), update); fanoutErr != nil {
-				e.c.log.Warn().Err(fanoutErr).Str("call_id", update.CallID).Msg("group rekey fanout failed")
-			}
+			e.fanOutGroupRekey(update)
 		}
 	case "waiting_room_update":
 		room, parseErr := signaling.ParseWaitingRoomUpdate(&envelope.Action)
@@ -155,13 +151,27 @@ func callControlParticipant(envelope *signaling.CallControlEnvelope) types.JID {
 	return envelope.From.ToNonAD()
 }
 
-// isUnansweredGroupInvite reports whether callID is an incoming group call that Answer
-// has not accepted yet.
-func (e *engine) isUnansweredGroupInvite(callID string) bool {
+// deferGroupRekey keeps a rekey request for an incoming group call that Answer has not
+// accepted yet, the latest one, for Answer to fan out, and reports whether it did. A
+// preaccepted invite is no member yet: keying the call from here would replace the
+// epoch its real participants use.
+func (e *engine) deferGroupRekey(update groupCallUpdate) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	m := e.calls[callID]
-	return m != nil && m.unansweredGroupInvite()
+	m := e.calls[update.CallID]
+	if m == nil || !m.unansweredGroupInvite() {
+		return false
+	}
+	pending := cloneGroupCallUpdate(update)
+	m.pendingRekey = &pending
+	return true
+}
+
+// fanOutGroupRekey answers a rekey request with a fresh epoch of ours.
+func (e *engine) fanOutGroupRekey(update groupCallUpdate) {
+	if err := e.distributeRequestedGroupEpoch(context.Background(), update); err != nil {
+		e.c.log.Warn().Err(err).Str("call_id", update.CallID).Msg("group rekey fanout failed")
+	}
 }
 
 func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {

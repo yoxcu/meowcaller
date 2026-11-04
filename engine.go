@@ -80,6 +80,9 @@ type engineCall struct {
 	// arrives; until Answer it stays inert (no media, no key epoch of ours), so an
 	// integrator that never answers leaves it ringing instead of half joined.
 	answered bool
+	// pendingRekey is the latest rekey request of an incoming group call that rang
+	// unanswered; Answer fans it out.
+	pendingRekey *groupCallUpdate
 }
 
 // unansweredGroupInvite reports whether m is an incoming group call that Answer has
@@ -689,8 +692,14 @@ func (e *engine) answer(c *Call) error {
 		}
 		e.mu.Lock()
 		m.answered = true
+		pending := m.pendingRekey
+		m.pendingRekey = nil
 		e.mu.Unlock()
 		c.setPhase(CallPhaseConnecting)
+		if pending != nil {
+			// The call asked for a new epoch while it rang; we are a member now.
+			e.fanOutGroupRekey(*pending)
+		}
 		e.maybeStartMedia(c.id)
 		return nil
 	}
