@@ -189,6 +189,33 @@ func parseGroupCallID(raw string) (types.JID, error) {
 	return jid.ToNonAD(), nil
 }
 
+// groupSelf is this client's account as the group rules match it: its JIDs without
+// devices. An entry is ours when any of its identities is in it.
+type groupSelf map[types.JID]struct{}
+
+func groupSelfSet(self []types.JID) groupSelf {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L108-L115
+	set := make(groupSelf, len(self))
+	for _, jid := range self {
+		if jid = jid.ToNonAD(); !jid.IsEmpty() {
+			set[jid] = struct{}{}
+		}
+	}
+	return set
+}
+
+func (s groupSelf) has(identities ...types.JID) bool {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L108-L115
+	for _, jid := range identities {
+		if jid = jid.ToNonAD(); !jid.IsEmpty() {
+			if _, ok := s[jid]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Client) groupSelfJIDs() []types.JID {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L108-L115
 	if c.ownGroupJIDs == nil {
@@ -205,12 +232,7 @@ func remoteGroupCallTargets(
 	self []types.JID,
 ) []types.JID {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L108-L115
-	seen := make(map[types.JID]struct{}, len(participants)*3+len(self))
-	for _, jid := range self {
-		if jid = jid.ToNonAD(); !jid.IsEmpty() {
-			seen[jid] = struct{}{}
-		}
-	}
+	seen := groupSelfSet(self)
 	targets := make([]types.JID, 0, len(participants))
 	for _, participant := range participants {
 		identities := []types.JID{
@@ -218,16 +240,7 @@ func remoteGroupCallTargets(
 			participant.JID.ToNonAD(),
 			participant.PhoneNumber.ToNonAD(),
 		}
-		duplicate := false
-		for _, jid := range identities {
-			if jid.IsEmpty() {
-				continue
-			}
-			if _, exists := seen[jid]; exists {
-				duplicate = true
-				break
-			}
-		}
+		duplicate := seen.has(identities...)
 		for _, jid := range identities {
 			if !jid.IsEmpty() {
 				seen[jid] = struct{}{}

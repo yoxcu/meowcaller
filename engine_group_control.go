@@ -245,7 +245,7 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 				call.setWaitingRoomState(state)
 			}
 		}
-		call.setGroupState(groupCallStateFromUpdate(stored))
+		call.setGroupState(groupCallStateFromUpdate(stored, e.c.groupSelfJIDs()))
 	}
 	e.maybeStartMedia(update.CallID)
 	return true

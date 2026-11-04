@@ -108,6 +108,62 @@ func TestInitialGroupAckPublishesAuthoritativeRoster(t *testing.T) {
 	}
 }
 
+func TestGroupStateMarksSelfAsGroupCallTargetsDoes(t *testing.T) {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L108-L115
+	eng, call, creator := testGroupEngine("GROUP")
+	eng.calls["GROUP"].direction = CallDirectionOutgoing
+	selfPN := types.NewADJID("15550000001", 0, 4)
+	selfLID := types.NewADJID("100000000000001", 0, 4)
+	eng.c.ownGroupJIDs = func() []types.JID { return []types.JID{selfPN, selfLID} }
+	member := types.NewJID("200", types.HiddenUserServer)
+	user := func(jid types.JID, pn string, deviceUser string) waBinary.Node {
+		attrs := waBinary.Attrs{"jid": jid, "state": "connected"}
+		if pn != "" {
+			attrs["user_pn"] = types.NewJID(pn, types.DefaultUserServer)
+		}
+		return waBinary.Node{Tag: "user", Attrs: attrs, Content: []waBinary.Node{{
+			Tag: "device", Attrs: waBinary.Attrs{"jid": types.NewADJID(deviceUser, 0, 3), "pid": "4"},
+		}}}
+	}
+	ack := &waBinary.Node{
+		Tag:   "ack",
+		Attrs: waBinary.Attrs{"class": "call", "type": "offer", "id": "REQUEST"},
+		Content: []waBinary.Node{{
+			Tag: "group_info",
+			Attrs: waBinary.Attrs{
+				"call-id": "GROUP", "call-creator": creator,
+				"transaction-id": "7", "connected-limit": "32",
+				"media": "audio", "joinable": "1",
+			},
+			Content: []waBinary.Node{
+				user(selfLID.ToNonAD(), "", selfLID.User),
+				user(member, "15550000002", member.User),
+				user(types.NewJID("300", types.HiddenUserServer), selfPN.User, "300"),
+			},
+		}},
+	}
+
+	eng.onCallAck(ack)
+
+	state, ok := call.GroupState()
+	if !ok || len(state.Participants) != 3 {
+		t.Fatalf("group state = %#v, present=%v", state, ok)
+	}
+	for i, want := range []bool{true, false, true} {
+		if got := state.Participants[i].Self; got != want {
+			t.Errorf("participant %d Self = %v, want %v", i, got, want)
+		}
+	}
+	targets := remoteGroupCallTargets([]types.GroupParticipant{
+		{JID: selfLID.ToNonAD(), LID: selfLID.ToNonAD()},
+		{JID: member, LID: member},
+		{JID: types.NewJID("300", types.HiddenUserServer), PhoneNumber: selfPN.ToNonAD()},
+	}, eng.c.groupSelfJIDs())
+	if len(targets) != 1 || targets[0] != member {
+		t.Fatalf("targets = %v; the roster rule and Self disagree", targets)
+	}
+}
+
 func TestUnknownCallControlsUpdateHandScreenAndWaitingRoom(t *testing.T) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L31-L56
 	eng, call, creator := testGroupEngine("GROUP")

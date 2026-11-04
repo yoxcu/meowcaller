@@ -67,7 +67,10 @@ type GroupCallParticipant struct {
 	PN         types.JID
 	State      string
 	HandRaised bool
-	Devices    []GroupCallDevice
+	// Self marks this client's own account, matched by JID, phone number and LID as
+	// GroupCallTargets leaves it out: an entry that is no remote member.
+	Self    bool
+	Devices []GroupCallDevice
 }
 
 // GroupCallDevice is one participant device selected or considered by WhatsApp.
@@ -206,8 +209,9 @@ func (c *Call) setGroupState(state GroupCallState) {
 	})
 }
 
-func groupCallStateFromUpdate(update groupCallUpdate) GroupCallState {
+func groupCallStateFromUpdate(update groupCallUpdate, self []types.JID) GroupCallState {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/a95ab63017f996313ca7e4cfbbfb96fead1717a7/datasheets/api-group-call-state.md#L58-L68
+	ours := groupSelfSet(self)
 	state := GroupCallState{
 		TransactionID:  update.TransactionID,
 		RekeyRequested: update.RekeyRequested,
@@ -225,6 +229,7 @@ func groupCallStateFromUpdate(update groupCallUpdate) GroupCallState {
 		}
 		state.Participants[participantIndex] = GroupCallParticipant{
 			JID: participant.JID, PN: participant.PN, State: participant.State,
+			Self:    ours.has(participant.JID, participant.PN),
 			Devices: devices,
 		}
 	}
