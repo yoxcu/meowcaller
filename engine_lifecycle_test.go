@@ -623,12 +623,19 @@ func TestEndLocallySendsNothing(t *testing.T) {
 	var reasons []string
 	call.OnEnd(func(r string) { reasons = append(reasons, r) })
 
-	call.EndLocally("answered elsewhere")
-	call.EndLocally("again") // no-op
+	// Answered here, the <accept> still waits for the caller's <mute_v2>: it is never sent.
+	eng.calls["CID"].acceptPending = true
+	if !call.EndLocally("answered on another device") {
+		t.Fatal("EndLocally of a ringing call reported false")
+	}
+	if call.EndLocally("again") { // no-op
+		t.Fatal("EndLocally of an ended call reported true")
+	}
+	eng.sendAccept("CID", peerJID(), creatorJID()) // the mute_v2 after the end: nothing
 	if got := call.State(); got != CallPhaseEnded {
 		t.Fatalf("phase = %d, want Ended", got)
 	}
-	if len(reasons) != 1 || reasons[0] != "answered elsewhere" {
+	if len(reasons) != 1 || reasons[0] != "answered on another device" {
 		t.Fatalf("OnEnd reasons = %q", reasons)
 	}
 	if !cancelled || eng.lookup("CID") != nil {
@@ -639,5 +646,20 @@ func TestEndLocallySendsNothing(t *testing.T) {
 	}
 	if len(sent) != 0 {
 		t.Fatalf("sent %d stanzas, want none: %v", len(sent), sent)
+	}
+}
+
+// Once this device sent its <accept> the call is answered here: EndLocally leaves it.
+func TestEndLocallyAfterAccept(t *testing.T) {
+	c := &Client{}
+	c.eng = newEngine(c)
+	eng := c.eng
+	call := &Call{eng: eng, id: "CID", peer: peerJID(), phase: CallPhaseConnecting}
+	eng.calls["CID"] = &engineCall{call: call, direction: CallDirectionIncoming, from: peerJID(),
+		creator: creatorJID(), accepted: true}
+	ended := false
+	call.OnEnd(func(string) { ended = true })
+	if call.EndLocally("answered on another device") || ended || eng.lookup("CID") == nil {
+		t.Fatalf("EndLocally ended an accepted call (OnEnd %v, entry %v)", ended, eng.lookup("CID"))
 	}
 }
