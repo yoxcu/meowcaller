@@ -2,8 +2,14 @@ package meowcaller
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"strconv"
 	"testing"
 
+	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/types"
 )
 
@@ -210,10 +216,120 @@ func TestRemoteGroupCallTargetsExcludeSelfAndAliases(t *testing.T) {
 		[]types.JID{self},
 	)
 	if len(got) != 3 ||
-		got[0] != first.String() ||
-		got[1] != second.String() ||
-		got[2] != phoneOnly.String() {
+		got[0] != first ||
+		got[1] != second ||
+		got[2] != phoneOnly {
 		t.Fatalf("remote targets = %v", got)
+	}
+}
+
+func TestRemoteGroupCallTargetsPreferLIDAndDropSelfByAnyIdentity(t *testing.T) {
+	selfPN := types.NewADJID("15550000001", 0, 7) // the session's device JID
+	selfLID := types.NewJID("100000000000001", types.HiddenUserServer)
+	memberPN := types.NewJID("15550000002", types.DefaultUserServer)
+	memberLID := types.NewJID("100000000000002", types.HiddenUserServer)
+	otherLID := types.NewJID("100000000000003", types.HiddenUserServer)
+	pnOnly := types.NewJID("15550000004", types.DefaultUserServer)
+	self := []types.JID{selfPN, selfLID}
+	for _, tc := range []struct {
+		name   string
+		roster []types.GroupParticipant
+		want   []types.JID
+	}{{
+		name: "PN-addressed group",
+		roster: []types.GroupParticipant{
+			{JID: selfPN.ToNonAD(), PhoneNumber: selfPN.ToNonAD(), LID: selfLID},
+			{JID: memberPN, PhoneNumber: memberPN, LID: memberLID},
+			{JID: otherLID, LID: otherLID},
+			{JID: pnOnly, PhoneNumber: pnOnly},
+		},
+		want: []types.JID{memberLID, otherLID, pnOnly},
+	}, {
+		name: "LID-addressed group",
+		roster: []types.GroupParticipant{
+			{JID: selfLID, LID: selfLID, PhoneNumber: selfPN.ToNonAD()},
+			{JID: memberLID, LID: memberLID, PhoneNumber: memberPN},
+			{JID: otherLID, LID: otherLID},
+			{PhoneNumber: pnOnly},
+		},
+		want: []types.JID{memberLID, otherLID, pnOnly},
+	}, {
+		// Self by its number alone; the member's first entry has no LID, its second
+		// is the same member again.
+		name: "self by PN only, member listed twice",
+		roster: []types.GroupParticipant{
+			{JID: selfPN.ToNonAD()},
+			{JID: memberPN, PhoneNumber: memberPN},
+			{JID: memberLID, LID: memberLID, PhoneNumber: memberPN},
+			{LID: otherLID},
+			{PhoneNumber: pnOnly},
+		},
+		want: []types.JID{memberPN, otherLID, pnOnly},
+	}} {
+		if got := remoteGroupCallTargets(tc.roster, self); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: targets = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestGroupCallTargetsReadsRosterOnce(t *testing.T) {
+	selfLID := types.NewJID("100000000000001", types.HiddenUserServer)
+	memberLID := types.NewJID("100000000000002", types.HiddenUserServer)
+	memberPN := types.NewJID("15550000002", types.DefaultUserServer)
+	var asked []types.JID
+	c := &Client{
+		getGroupInfo: func(_ context.Context, group types.JID) (*types.GroupInfo, error) {
+			asked = append(asked, group)
+			return &types.GroupInfo{Participants: []types.GroupParticipant{
+				{JID: selfLID, LID: selfLID},
+				{JID: memberPN, PhoneNumber: memberPN, LID: memberLID},
+			}}, nil
+		},
+		ownGroupJIDs: func() []types.JID { return []types.JID{selfLID} },
+	}
+	got, err := c.GroupCallTargets(context.Background(), "120363000000000001")
+	if err != nil || !slices.Equal(got, []types.JID{memberLID}) {
+		t.Fatalf("GroupCallTargets = %v, %v; want [%s]", got, err, memberLID)
+	}
+	if len(asked) != 1 || asked[0] != types.NewJID("120363000000000001", types.GroupServer) {
+		t.Fatalf("roster lookups = %v", asked)
+	}
+	if _, err = c.GroupCallTargets(context.Background(), "15550000002@s.whatsapp.net"); err == nil {
+		t.Fatal("a user JID was taken as a group")
+	}
+	lookupErr := errors.New("roster IQ failed")
+	c.getGroupInfo = func(context.Context, types.JID) (*types.GroupInfo, error) { return nil, lookupErr }
+	if _, err = c.GroupCallTargets(context.Background(), "120363000000000001@g.us"); !errors.Is(err, lookupErr) {
+		t.Fatalf("lookup error = %v, want it wrapped", err)
+	}
+}
+
+func TestGroupCallBoundErrors(t *testing.T) {
+	self := types.NewJID("100000000000001", types.HiddenUserServer)
+	c := &Client{wa: &whatsmeow.Client{Store: &store.Device{LID: self}}}
+	c.eng = &engine{c: c, calls: map[string]*engineCall{}}
+	targets := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = types.NewJID(strconv.Itoa(100000000000100+i), types.HiddenUserServer).String()
+		}
+		return out
+	}
+	for n, want := range map[int]error{0: ErrGroupTooSmall, 1: ErrGroupTooSmall, 32: ErrGroupTooLarge} {
+		if _, err := c.GroupCallWithOptions(context.Background(), targets(n), GroupCallOptions{}); !errors.Is(err, want) {
+			t.Errorf("%d targets: err = %v, want %v", n, err, want)
+		}
+	}
+	// A target listed twice counts once.
+	twice := append(targets(1), targets(1)...)
+	if _, err := c.GroupCallWithOptions(context.Background(), twice, GroupCallOptions{}); !errors.Is(err, ErrGroupTooSmall) {
+		t.Errorf("one target twice: err = %v, want ErrGroupTooSmall", err)
+	}
+	for _, n := range []int{2, 31} {
+		selected, err := c.eng.resolveGroupTargets(context.Background(), targets(n), self)
+		if err != nil || len(selected) != n {
+			t.Errorf("%d targets: %d selected, err = %v", n, len(selected), err)
+		}
 	}
 }
 

@@ -280,10 +280,10 @@ func (e *engine) resolveGroupTargets(
 		selected = append(selected, participant)
 	}
 	if len(selected) < 2 {
-		return nil, errors.New("meowcaller: group call requires at least two distinct remote targets")
+		return nil, ErrGroupTooSmall
 	}
 	if len(selected) > 31 {
-		return nil, errors.New("meowcaller: group call supports at most 31 remote targets")
+		return nil, ErrGroupTooLarge
 	}
 	return selected, nil
 }
