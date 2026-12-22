@@ -36,6 +36,15 @@ func newParticipantVoice(t *testing.T, callKey []byte, self, sender types.JID, h
 
 func (v *participantVoice) packet(t *testing.T) []byte {
 	t.Helper()
+	packet, err := v.pipe.ProtectAudio(v.payload(t))
+	if err != nil {
+		t.Fatalf("protect: %v", err)
+	}
+	return packet
+}
+
+func (v *participantVoice) payload(t *testing.T) []byte {
+	t.Helper()
 	pcm := make([]float32, FrameSamples)
 	for i := range pcm {
 		pcm[i] = float32(0.5 * math.Sin(2*math.Pi*v.hz*float64(v.phase)/SampleRate))
@@ -45,11 +54,7 @@ func (v *participantVoice) packet(t *testing.T) []byte {
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	packet, err := v.pipe.ProtectAudio(payload)
-	if err != nil {
-		t.Fatalf("protect: %v", err)
-	}
-	return packet
+	return payload
 }
 
 // toneLevel is the amplitude of hz in pcm.
@@ -251,4 +256,32 @@ func TestParticipantAudioCallbackConcurrentSwitch(t *testing.T) {
 		d.mu.Unlock()
 	})
 	wg.Wait()
+}
+
+// MLow on its own payload type (122) is a member's voice like the shared type's (120).
+func TestSeparateMlowPayloadTypeIsHeard(t *testing.T) {
+	const hz = 440.0
+	callKey := iota32()
+	self, peer := mediaTestJID("111111111111111", 14), mediaTestJID("222222222222222", 0)
+	d := newAudioDelivery(t, callKey, self, peer)
+	voice := newParticipantVoice(t, callKey, self, peer, hz)
+	var pcm []float32
+	d.call.OnParticipantAudio(func(f ParticipantAudioFrame) { pcm = append(pcm, f.PCM...) })
+	for i := range 10 {
+		header := rtp.RtpHeader{
+			PayloadType: rtp.RtpPayloadTypeMlow, SequenceNumber: uint16(i + 1),
+			Timestamp: uint32(i * FrameSamples), Ssrc: voice.pipe.stream.Ssrc,
+		}
+		packet, err := voice.pipe.ProtectRTP(&header, voice.payload(t))
+		if err != nil {
+			t.Fatalf("protect: %v", err)
+		}
+		if parsed, ok := rtp.ParseRtpHeader(packet); !ok || classifyMediaPayload(parsed) != mediaPayloadAudio {
+			t.Fatalf("payload type %d is not audio", parsed.PayloadType)
+		}
+		d.receive(t, packet)
+	}
+	if level := toneLevel(pcm[5*FrameSamples:9*FrameSamples], hz); level < 0.2 {
+		t.Errorf("tone level %.4f, want the member's voice", level)
+	}
 }

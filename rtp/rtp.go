@@ -13,6 +13,10 @@ import (
 
 const (
 	RtpPayloadTypeOpus uint8 = 120
+	// RtpPayloadTypeMlow is MLow on a payload type of its own ("mlow-1"), which a peer may
+	// use instead of the shared 120, in a video call for one.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/a8f8f30e40d604db78ef1a72bc67cba067d3e3de/wacore/src/voip_control/audio_format.rs#L51-L57
+	RtpPayloadTypeMlow uint8 = 122
 	// RtpPayloadTypeAppData carries protobuf call reactions and other RTC app data.
 	RtpPayloadTypeAppData uint8 = 119
 	// RtpPayloadTypeH264 is the WhatsApp video (H.264) RTP payload type, used to demux
@@ -49,7 +53,7 @@ var OpusPrimingFrame2 = [5]byte{0x90, 0xb8, 0x14, 0x14, 0xc4}
 // IsWhatsappOpusRtpPayload reports whether the payload type is WhatsApp Opus.
 func IsWhatsappOpusRtpPayload(payloadType uint8) bool {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/rtp.rs#L28-L30
-	return payloadType == RtpPayloadTypeOpus || payloadType == 121
+	return payloadType == RtpPayloadTypeOpus || payloadType == 121 || payloadType == RtpPayloadTypeMlow
 }
 
 // IsOpusDtxPayload reports DTX / comfort-noise frames (RFC 0x10, mlow 0x90, warmup).

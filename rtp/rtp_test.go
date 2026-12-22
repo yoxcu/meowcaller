@@ -235,7 +235,8 @@ func TestClassifiers(t *testing.T) {
 	if !IsOpusMlowSpeechPayload(bytes.Repeat([]byte{0x48}, 20)) || IsOpusMlowSpeechPayload(bytes.Repeat([]byte{0x48}, 4)) {
 		t.Error("mlow speech classification wrong")
 	}
-	if !IsWhatsappOpusRtpPayload(120) || !IsWhatsappOpusRtpPayload(121) || IsWhatsappOpusRtpPayload(96) {
+	if !IsWhatsappOpusRtpPayload(120) || !IsWhatsappOpusRtpPayload(121) || !IsWhatsappOpusRtpPayload(122) ||
+		IsWhatsappOpusRtpPayload(96) {
 		t.Error("payload-type classification wrong")
 	}
 }
