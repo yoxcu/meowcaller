@@ -28,12 +28,9 @@ func (e *engine) onUnknownCallEvent(node *waBinary.Node) {
 			return
 		}
 		update := groupCallUpdateFromSignaling(*parsed)
-		if e.applyGroupUpdate(update) && update.RekeyRequested {
-			if e.deferGroupRekey(update) {
-				e.c.log.Debug().Str("call_id", update.CallID).Msg("group rekey request deferred until Answer")
-				return
-			}
-			e.fanOutGroupRekey(update)
+		e.applyGroupUpdate(update)
+		if update.RekeyRequested {
+			e.answerGroupRekey(update.CallID, update.TransactionID)
 		}
 	case "waiting_room_update":
 		room, parseErr := signaling.ParseWaitingRoomUpdate(&envelope.Action)
@@ -151,29 +148,121 @@ func callControlParticipant(envelope *signaling.CallControlEnvelope) types.JID {
 	return envelope.From.ToNonAD()
 }
 
-// deferGroupRekey keeps a rekey request for an incoming group call that Answer has not
-// accepted yet, the latest one, for Answer to fan out, and reports whether it did. A
-// preaccepted invite is no member yet: keying the call from here would replace the
-// epoch its real participants use.
-func (e *engine) deferGroupRekey(update groupCallUpdate) bool {
+// answerGroupRekey answers a rekey request made at transactionID with a fresh epoch of
+// ours for the committed roster, which may hold PIDs an earlier update of the same
+// transaction brought. An incoming group call that Answer has not accepted yet keeps the
+// latest request for Answer instead: a preaccepted invite is no member yet, and keying
+// the call from here would replace the epoch its real participants use.
+func (e *engine) answerGroupRekey(callID string, transactionID uint32) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	m := e.calls[update.CallID]
-	if m == nil || !m.unansweredGroupInvite() {
+	m := e.calls[callID]
+	if m == nil || !m.claimGroupRekey(transactionID) {
+		e.mu.Unlock()
+		e.c.log.Debug().
+			Str("call_id", callID).
+			Uint32("transaction_id", transactionID).
+			Msg("group rekey request is stale or already answered")
+		return
+	}
+	roster := cloneGroupCallUpdate(*m.groupUpdate)
+	if m.unansweredGroupInvite() {
+		m.pendingRekey = &roster
+		e.mu.Unlock()
+		e.c.log.Debug().Str("call_id", callID).Msg("group rekey request deferred until Answer")
+		return
+	}
+	e.mu.Unlock()
+	e.fanOutGroupRekey(roster)
+}
+
+// claimGroupRekey claims the answer to a rekey request made at transactionID, so that a
+// repeat of the request does not key the call twice: only while the committed roster is at
+// exactly that transaction, and not once it is claimed or its epoch is installed. The
+// caller holds e.mu.
+func (m *engineCall) claimGroupRekey(transactionID uint32) bool {
+	// Source of truth: https://github.com/purpshell/meowcaller/pull/73 (claimGroupRekey)
+	if m.groupUpdate == nil || m.groupUpdate.TransactionID != transactionID ||
+		m.groupRekeyTxID >= transactionID ||
+		m.hasGroupEpoch && m.groupEpochTxID >= transactionID {
 		return false
 	}
-	pending := cloneGroupCallUpdate(update)
-	m.pendingRekey = &pending
+	if !m.unansweredGroupInvite() {
+		m.groupRekeyTxID = transactionID
+	}
 	return true
 }
 
-// fanOutGroupRekey answers a rekey request with a fresh epoch of ours.
-func (e *engine) fanOutGroupRekey(update groupCallUpdate) {
-	if err := e.distributeRequestedGroupEpoch(context.Background(), update); err != nil {
-		e.c.log.Warn().Err(err).Str("call_id", update.CallID).Msg("group rekey fanout failed")
+// fanOutGroupRekey answers a claimed rekey request. A fan-out that installed no epoch (no
+// member had a PID yet) gives the claim back: a repeat with the PIDs can still answer.
+func (e *engine) fanOutGroupRekey(roster groupCallUpdate) {
+	err := e.distributeRequestedGroupEpoch(context.Background(), roster)
+	if err != nil {
+		e.c.log.Warn().Err(err).Str("call_id", roster.CallID).Msg("group rekey fanout failed")
 	}
+	e.mu.Lock()
+	if m := e.calls[roster.CallID]; m != nil && m.groupRekeyTxID == roster.TransactionID {
+		m.groupRekeyTxID = 0
+	}
+	e.mu.Unlock()
 }
 
+// mergeGroupUpdate is the snapshot a call holds after update, and whether that differs from
+// current. The higher transaction decides the roster. At the same transaction update fills
+// in the PIDs current lacks (a call's roster can come without them and be repeated with
+// them), and an update of any age brings a relay allocation newer than the one held.
+func mergeGroupUpdate(current *groupCallUpdate, update groupCallUpdate) (merged groupCallUpdate, changed bool) {
+	// Source of truth: https://github.com/purpshell/meowcaller/pull/73 (completeGroupSnapshot)
+	if current == nil || update.TransactionID > current.TransactionID {
+		return cloneGroupCallUpdate(update), true
+	}
+	merged = cloneGroupCallUpdate(*current)
+	if update.TransactionID == current.TransactionID {
+		changed = fillGroupPIDs(&merged, update)
+	}
+	if update.Relay != nil && (merged.Relay == nil || update.Relay.TransactionID > merged.Relay.TransactionID) {
+		merged.Relay = cloneGroupCallUpdate(update).Relay
+		changed = true
+	}
+	return merged, changed
+}
+
+// fillGroupPIDs gives to's connected devices without a PID the one from holds for them,
+// and reports whether any got one. A PID that to already holds is never used twice.
+func fillGroupPIDs(to *groupCallUpdate, from groupCallUpdate) bool {
+	// Source of truth: https://github.com/purpshell/meowcaller/pull/73 (fillMissingGroupPIDs)
+	known := make(map[types.JID]uint32)
+	for _, participant := range from.Participants {
+		for _, device := range participant.Devices {
+			if device.HasPID {
+				known[device.JID] = device.PID
+			}
+		}
+	}
+	held := make(map[uint32]bool)
+	for _, participant := range to.Participants {
+		for _, device := range participant.Devices {
+			if device.HasPID {
+				held[device.PID] = true
+			}
+		}
+	}
+	filled := false
+	for _, participant := range to.Participants {
+		if participant.State != "connected" {
+			continue
+		}
+		for i := range participant.Devices {
+			device := &participant.Devices[i]
+			if pid, ok := known[device.JID]; ok && !device.HasPID && !held[pid] {
+				device.PID, device.HasPID = pid, true
+				held[pid], filled = true, true
+			}
+		}
+	}
+	return filled
+}
+
+// applyGroupUpdate merges update into the call's roster and reports whether it changed it.
 func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/65b1dbf33f365db7392e438c3e3bf3651decb6cf/datasheets/group-media-receive.md#L83-L100
 	if update.CallID == "" {
@@ -189,11 +278,12 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 			Msg("dropping group update for unknown or ended call")
 		return false
 	}
-	if m.groupUpdate != nil && update.TransactionID <= m.groupUpdate.TransactionID {
+	current := m.groupUpdate
+	stored, changed := mergeGroupUpdate(current, update)
+	if !changed {
 		e.mu.Unlock()
 		return false
 	}
-	stored := cloneGroupCallUpdate(update)
 	receivers := m.groupReceivers
 	e.mu.Unlock()
 
@@ -213,9 +303,10 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 		}
 		return false
 	}
-	if m.groupUpdate != nil && update.TransactionID <= m.groupUpdate.TransactionID {
+	if m.groupUpdate != current {
+		// Another update was installed meanwhile: merge with that one.
 		e.mu.Unlock()
-		return false
+		return e.applyGroupUpdate(update)
 	}
 	m.group = true
 	m.groupUpdate = &stored
@@ -229,7 +320,7 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 	e.mu.Unlock()
 	e.c.log.Debug().
 		Str("call_id", update.CallID).
-		Uint32("transaction_id", update.TransactionID).
+		Uint32("transaction_id", stored.TransactionID).
 		Bool("has_relay", stored.Relay != nil).
 		Bool("rekey_requested", update.RekeyRequested).
 		Msg("group update installed")

@@ -68,6 +68,7 @@ type engineCall struct {
 	groupRawEpoch     []byte
 	groupEpochTxID    uint32
 	hasGroupEpoch     bool
+	groupRekeyTxID    uint32 // the rekey request being answered, 0: none
 	started           bool
 	cancel            context.CancelFunc // tears down this call's media goroutine
 	waitingRoomCancel context.CancelFunc
@@ -699,6 +700,9 @@ func (e *engine) answer(c *Call) error {
 		m.answered = true
 		pending := m.pendingRekey
 		m.pendingRekey = nil
+		if pending != nil {
+			m.groupRekeyTxID = pending.TransactionID
+		}
 		e.mu.Unlock()
 		c.setPhase(CallPhaseConnecting)
 		if pending != nil {

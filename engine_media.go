@@ -307,7 +307,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					e.mu.Unlock()
 					return fmt.Errorf("meowcaller: group media prerequisites changed during startup")
 				}
-				update := cloneGroupCallUpdate(*current.groupUpdate)
+				roster := current.groupUpdate
+				update := cloneGroupCallUpdate(*roster)
 				rawEpoch := append([]byte(nil), current.groupRawEpoch...)
 				transactionID := current.groupEpochTxID
 				e.mu.Unlock()
@@ -335,8 +336,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					installed = true
 					break
 				}
-				if current.groupUpdate != nil &&
-					current.groupUpdate.TransactionID <= update.TransactionID &&
+				if current.groupUpdate == roster &&
 					current.groupEpochTxID <= transactionID {
 					current.groupReceivers = audioReceivers
 					e.mu.Unlock()

@@ -1319,15 +1319,16 @@ func TestParticipantReceiveRegistryExternalFailureIsAtomicAndRetryable(t *testin
 		t.Fatal("successful retry did not enable committed group mode")
 	}
 
+	update.TransactionID = 17
 	err = registry.ApplyGroupUpdateTransaction(update, func(func()) error {
 		applyCalls++
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("duplicate transaction: %v", err)
+		t.Fatalf("stale transaction: %v", err)
 	}
 	if applyCalls != 2 || commitCalls != 1 {
-		t.Fatalf("duplicate invoked apply/commit: (%d, %d), want (2, 1)", applyCalls, commitCalls)
+		t.Fatalf("stale transaction invoked apply/commit: (%d, %d), want (2, 1)", applyCalls, commitCalls)
 	}
 }
 

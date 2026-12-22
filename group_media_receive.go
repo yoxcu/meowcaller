@@ -242,7 +242,8 @@ func (r *participantReceiveRegistry) ApplyGroupUpdateTransaction(
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.hasGroupUpdate && update.TransactionID <= r.transactionID {
+	// The same transaction again completes the roster (mergeGroupUpdate).
+	if r.hasGroupUpdate && update.TransactionID < r.transactionID {
 		return nil
 	}
 	prepared, err := r.prepareGroupUpdateLocked(update)

@@ -183,7 +183,7 @@ func (c *Call) setGroupState(state GroupCallState) {
 	c.mu.Lock()
 	if c.groupState != nil &&
 		c.groupState.TransactionID != 0 &&
-		state.TransactionID <= c.groupState.TransactionID {
+		state.TransactionID < c.groupState.TransactionID {
 		c.mu.Unlock()
 		return
 	}
