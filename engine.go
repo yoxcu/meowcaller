@@ -1102,6 +1102,7 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 	if len(kids) == 0 {
 		return false
 	}
+	e.logGroupMemberStanza(callNode, &kids[0])
 	switch kids[0].Tag {
 	case "group_update", "enc_rekey", "waiting_room_update", "user_action", "screen_share":
 		// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L31-L56
@@ -1163,6 +1164,28 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 		return true
 	}
 	return false
+}
+
+// logGroupMemberStanza logs what a mute_v2 or video stanza of a group call says about its
+// sender: neither OnMuteState nor OnVideoState names one.
+func (e *engine) logGroupMemberStanza(callNode, child *waBinary.Node) {
+	if child.Tag != "mute_v2" && child.Tag != "video" {
+		return
+	}
+	callID := child.AttrGetter().OptionalString("call-id")
+	e.mu.Lock()
+	m := e.calls[callID]
+	group := m != nil && m.group
+	e.mu.Unlock()
+	if !group {
+		return
+	}
+	e.c.log.Info().
+		Str("call_id", callID).
+		Str("kind", child.Tag).
+		Str("stanza", e.c.names.attrs(callNode.Attrs)).
+		Str("action", e.c.names.attrs(child.Attrs)).
+		Msg("group member mute or video stanza")
 }
 
 // ackVideoStanza sends the typed <ack class="call" type="video"> for an inbound <video>

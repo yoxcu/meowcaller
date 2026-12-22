@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/rs/zerolog"
+	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
 )
@@ -446,6 +447,39 @@ func TestJIDLoggedDerivations(t *testing.T) {
 	for key := range jidLoggedDerivations {
 		if !found[key] {
 			t.Errorf("jidLoggedDerivations lists %q, which no longer exists", key)
+		}
+	}
+}
+
+// A mute_v2 or video stanza of a group call logs its sender fields, JIDs through the
+// formatter and other attributes by name only; a direct call's logs nothing.
+func TestGroupMemberStanzaNamesSender(t *testing.T) {
+	sender := types.NewADJID(jidTestNumber, 0, 1)
+	stanza := func(callID, tag string) *waBinary.Node {
+		return &waBinary.Node{Tag: "call", Attrs: waBinary.Attrs{ // no id: the video ack is not sent
+			"from": types.NewJID(callID, "call"), "participant": sender, "note": jidTestNumber,
+		}, Content: []waBinary.Node{{Tag: tag, Attrs: waBinary.Attrs{"call-id": callID, "call-creator": sender, "mute-state": "1"}}}}
+	}
+	group, _, _ := testGroupEngine("GROUP")
+	direct, _ := testEngineWithOutgoingCall()
+	for _, kind := range []string{"mute_v2", "video"} {
+		var buf bytes.Buffer
+		group.c.log, group.c.names = zerolog.New(&buf).Level(zerolog.InfoLevel), jidTestMask
+		group.onCallRaw(stanza("GROUP", kind))
+		masked := jidTestMask(sender)
+		want := `{"level":"info","call_id":"GROUP","kind":"` + kind + `","stanza":"from=` + jidTestMask(types.NewJID("GROUP", "call")) +
+			` note participant=` + masked + `","action":"call-creator=` + masked + ` call-id mute-state","message":"group member mute or video stanza"}`
+		if got, _, _ := strings.Cut(buf.String(), "\n"); got != want {
+			t.Errorf("%s: %s\nwant %s", kind, got, want)
+		}
+		if strings.Contains(buf.String(), jidTestNumber) {
+			t.Errorf("%s names a raw number: %s", kind, buf.String())
+		}
+		buf.Reset()
+		direct.c.log = zerolog.New(&buf)
+		direct.onCallRaw(stanza("CID", kind))
+		if strings.Contains(buf.String(), "group member") {
+			t.Errorf("direct call, %s: %s", kind, buf.String())
 		}
 	}
 }

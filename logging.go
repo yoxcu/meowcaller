@@ -1,8 +1,12 @@
 package meowcaller
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/purpshell/meowcaller/diag"
 	"github.com/rs/zerolog"
+	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/types"
 )
 
@@ -85,4 +89,18 @@ func (f jidNames) user(j types.JID) string {
 		return j.User
 	}
 	return f(j)
+}
+
+// attrs lists a stanza's attributes, sorted: "name=JID" for one that is a JID, only the
+// name for any other, whose value the formatter could not mask.
+func (f jidNames) attrs(attrs waBinary.Attrs) string {
+	list := make([]string, 0, len(attrs))
+	for name, value := range attrs {
+		if j, ok := value.(types.JID); ok {
+			name += "=" + f.jid(j)
+		}
+		list = append(list, name)
+	}
+	slices.Sort(list)
+	return strings.Join(list, " ")
 }
