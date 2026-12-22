@@ -512,7 +512,7 @@ func TestAnsweredDirectCallThatTurnsGroupFansOutRekey(t *testing.T) {
 // twoMemberRoster is a roster of us and one other member, both connected, at
 // transactionID. A roster with PIDs gives us 1 and the other member 2.
 func twoMemberRoster(creator types.JID, transactionID uint32, withPIDs bool) groupCallUpdate {
-	self, peer := types.NewADJID("1", 0, 2), types.NewADJID("400", 0, 5)
+	self, peer := mediaTestJID("1", 2), mediaTestJID("400", 5)
 	return groupCallUpdate{
 		CallID: "GROUP", CallCreator: creator, TransactionID: transactionID,
 		Participants: []groupCallParticipant{
@@ -578,6 +578,67 @@ func TestGroupUpdateAtOrBelowTheCommittedTransaction(t *testing.T) {
 	older.Relay = &groupCallRelay{TransactionID: 1, Key: []byte("first")}
 	if eng.applyGroupUpdate(older) {
 		t.Error("an older update's older relay was applied")
+	}
+	eng.calls["GROUP"].groupUpdate.Participants[1].Devices[0].HasPID = false
+	if eng.applyGroupUpdate(twoMemberRoster(creator, 3, true)) {
+		t.Error("an older update's PID was applied")
+	}
+}
+
+// A newer update may be partial: what it leaves out (a connected device's PID, the relay)
+// stays, so the member stays audible and media can start. What it states wins, and a
+// member it no longer lists is gone.
+func TestPartialGroupUpdateKeepsPIDsAndRelay(t *testing.T) {
+	eng, call, creator := testGroupEngine("GROUP")
+	registry := testGroupReceivers(t, eng)
+	first := twoMemberRoster(creator, 4, true)
+	first.Relay = &groupCallRelay{TransactionID: 2, Key: []byte("first")}
+	eng.applyGroupUpdate(first)
+	peer := registry.byPID[2]
+
+	partial := twoMemberRoster(creator, 5, false)
+	partial.Participants = append(partial.Participants, groupCallParticipant{
+		JID: types.NewJID("500", types.HiddenUserServer), State: "connected",
+		Devices: []groupCallDevice{{JID: types.NewADJID("500", 0, 1), PID: 3, HasPID: true}},
+	})
+	if !eng.applyGroupUpdate(partial) {
+		t.Fatal("newer partial roster was not applied")
+	}
+	committed := eng.calls["GROUP"].groupUpdate
+	if committed.TransactionID != 5 || len(committed.Participants) != 3 || committed.Relay == nil {
+		t.Fatalf("committed %+v, want the newer roster with the held relay", committed)
+	}
+	if peer == nil || registry.byPID[2] != peer || registry.byPID[3] == nil {
+		t.Errorf("media registry PIDs %v, want the held member and the new one", registry.byPID)
+	}
+	if state, _ := call.GroupState(); !state.Participants[1].Devices[0].HasPID {
+		t.Errorf("group state lost the PID: %+v", state)
+	}
+
+	// A relay of an older allocation does not come back; one of the same or a newer does.
+	for _, tc := range []struct {
+		transactionID, relayTransactionID uint32
+		key, want                         string
+	}{{6, 1, "older", "first"}, {7, 2, "same", "same"}, {8, 3, "newer", "newer"}} {
+		next := twoMemberRoster(creator, tc.transactionID, false)
+		next.Relay = &groupCallRelay{TransactionID: tc.relayTransactionID, Key: []byte(tc.key)}
+		eng.applyGroupUpdate(next)
+		if got := string(eng.calls["GROUP"].groupUpdate.Relay.Key); got != tc.want {
+			t.Errorf("relay %q after the %s one, want %q", got, tc.key, tc.want)
+		}
+	}
+
+	moved := twoMemberRoster(creator, 9, false)
+	moved.Participants[1].Devices[0].PID, moved.Participants[1].Devices[0].HasPID = 7, true
+	eng.applyGroupUpdate(moved)
+	if registry.byPID[7] != peer || registry.byPID[2] != nil {
+		t.Errorf("media registry PIDs %v, want the stated PID 7", registry.byPID)
+	}
+	gone := twoMemberRoster(creator, 10, false)
+	gone.Participants = gone.Participants[:1]
+	eng.applyGroupUpdate(gone)
+	if got := eng.calls["GROUP"].groupUpdate.Participants; len(got) != 1 {
+		t.Errorf("a member the newer roster left out stayed: %+v", got)
 	}
 }
 

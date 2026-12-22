@@ -207,21 +207,24 @@ func (e *engine) fanOutGroupRekey(roster groupCallUpdate) {
 }
 
 // mergeGroupUpdate is the snapshot a call holds after update, and whether that differs from
-// current. The higher transaction decides the roster. At the same transaction update fills
-// in the PIDs current lacks (a call's roster can come without them and be repeated with
-// them), and an update of any age brings a relay allocation newer than the one held.
+// current. The higher transaction decides the roster, current's at a tie. What that
+// snapshot leaves out comes from the other one: the PIDs of its connected devices, except
+// from an update older than current, and the relay, of which the newer allocation wins.
 func mergeGroupUpdate(current *groupCallUpdate, update groupCallUpdate) (merged groupCallUpdate, changed bool) {
 	// Source of truth: https://github.com/purpshell/meowcaller/pull/73 (completeGroupSnapshot)
-	if current == nil || update.TransactionID > current.TransactionID {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/group.rs#L142-L218
+	if current == nil {
 		return cloneGroupCallUpdate(update), true
 	}
-	merged = cloneGroupCallUpdate(*current)
-	if update.TransactionID == current.TransactionID {
-		changed = fillGroupPIDs(&merged, update)
+	merged, other := cloneGroupCallUpdate(*current), cloneGroupCallUpdate(update)
+	if update.TransactionID > current.TransactionID {
+		merged, other, changed = other, merged, true
 	}
-	if update.Relay != nil && (merged.Relay == nil || update.Relay.TransactionID > merged.Relay.TransactionID) {
-		merged.Relay = cloneGroupCallUpdate(update).Relay
+	if update.TransactionID >= current.TransactionID && fillGroupPIDs(&merged, other) {
 		changed = true
+	}
+	if other.Relay != nil && (merged.Relay == nil || other.Relay.TransactionID > merged.Relay.TransactionID) {
+		merged.Relay, changed = other.Relay, true
 	}
 	return merged, changed
 }
