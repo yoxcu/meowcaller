@@ -626,6 +626,57 @@ func TestGroupParticipantRejectKeepsCall(t *testing.T) {
 	}
 }
 
+// A group_update sets group on a 1:1 call too. The peer's decline still ends the call
+// while no roster named a second member besides us; from the first that does it is a
+// member's, also once a later roster is down to the peer. A call we placed as a group
+// call goes on whatever its roster.
+func TestRosterOfThePeerAloneKeepsReject(t *testing.T) {
+	self := types.NewJID("100", types.HiddenUserServer)
+	peer := types.NewJID("200", types.HiddenUserServer)
+	third := types.NewJID("300", types.HiddenUserServer)
+	for _, tc := range []struct {
+		name    string
+		placed  bool // as a group call
+		rosters [][]types.JID
+		wantEnd bool
+	}{
+		{"1:1, no roster", false, nil, true},
+		{"1:1, an empty roster", false, [][]types.JID{{}}, true},
+		{"1:1, the peer alone", false, [][]types.JID{{peer}}, true},
+		{"1:1, us and the peer, twice", false, [][]types.JID{{self, peer}, {self, peer}}, true},
+		{"1:1, a second member", false, [][]types.JID{{self, peer}, {self, peer, third}}, false},
+		{"1:1, a second member who left", false, [][]types.JID{{self, peer, third}, {self, peer}}, false},
+		{"group call, one member left", true, [][]types.JID{{self, peer}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, call := testEngineWithOutgoingCall()
+			eng.c.ownGroupJIDs = func() []types.JID { return []types.JID{self} }
+			eng.calls["CID"].group = tc.placed
+			call.setPhase(CallPhaseRinging)
+			reason := ""
+			call.OnEnd(func(r string) { reason = r })
+			for i, roster := range tc.rosters {
+				update := groupCallUpdate{CallID: "CID", TransactionID: uint32(i + 1)}
+				for _, jid := range roster {
+					update.Participants = append(update.Participants, groupCallParticipant{JID: jid, State: "invited"})
+				}
+				if !eng.applyGroupUpdate(update) {
+					t.Fatalf("roster %d not applied", i)
+				}
+			}
+
+			eng.onReject(&events.CallReject{BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: peer}})
+			want := ""
+			if tc.wantEnd {
+				want = "rejected"
+			}
+			if reason != want || (eng.lookup("CID") == nil) != tc.wantEnd {
+				t.Fatalf("end reason %q, entry kept %v; want reason %q", reason, eng.lookup("CID") != nil, want)
+			}
+		})
+	}
+}
+
 func TestGroupRejectEndsOnlyAnUnansweredIncomingCall(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
