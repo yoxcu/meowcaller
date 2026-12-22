@@ -31,6 +31,7 @@ const (
 	groupRegistryInstallMaxAttempts = 32
 	groupRegistryInstallBackoff     = 5 * time.Millisecond
 	videoPLIInterval                = 300 * time.Millisecond
+	relayConnectTimeout             = 12 * time.Second
 )
 
 type videoReceiveState struct {
@@ -130,26 +131,11 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 		"ipv4": ep.addresses[0].ipv4, "port": ep.addresses[0].port, "token_id": ep.tokenID,
 	})
 
-	type result struct {
-		ch  *relay.RelayMediaChannel
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		ch, err := relay.ConnectRelayMedia(addr, relay.WithLogger(log))
-		done <- result{ch, err}
-	}()
-	var ch *relay.RelayMediaChannel
-	select {
-	case r := <-done:
-		if r.err != nil {
-			return nil, nil, fmt.Errorf("relay connect: %w", r.err)
-		}
-		ch = r.ch
-	case <-time.After(12 * time.Second):
-		return nil, nil, fmt.Errorf("relay connect timed out (DTLS didn't complete)")
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+	dialCtx, cancel := context.WithTimeout(ctx, relayConnectTimeout)
+	defer cancel()
+	ch, err := relay.ConnectRelayMedia(dialCtx, addr, relay.WithLogger(log))
+	if err != nil {
+		return nil, nil, fmt.Errorf("relay connect: %w", err)
 	}
 	log.Info().Str("relay_name", ep.relayName).Msg("relay DataChannel open")
 

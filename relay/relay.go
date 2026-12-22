@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"fmt"
 	"net"
 
@@ -125,8 +126,9 @@ func (c *RelayMediaChannel) Recv(buf []byte) (int, error) {
 
 // ConnectRelayMedia connects the full media stack (UDP→DTLS→SCTP→DataChannel) to one
 // relay endpoint. Self-signed cert; server-cert verification skipped (media auth is
-// HBH SRTP, not DTLS). No vector — validated only against a live relay.
-func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChannel, error) {
+// HBH SRTP, not DTLS). ctx bounds the connecting only, in every phase: once it ends,
+// nothing of an unfinished attempt is left. No vector — validated only against a live relay.
+func ConnectRelayMedia(ctx context.Context, relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChannel, error) {
 	// NOT VALIDATED: no vector exists for the live transport; exercised only against a real relay.
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/src/voip/transport.rs#L136-L195
 	cfg := resolveConfig(opts)
@@ -137,6 +139,9 @@ func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChann
 	fail := func(err error) (*RelayMediaChannel, error) {
 		for i := len(cleanup) - 1; i >= 0; i-- {
 			_ = cleanup[i]()
+		}
+		if ctx.Err() != nil && err != ctx.Err() {
+			err = fmt.Errorf("%w (%w)", ctx.Err(), err)
 		}
 		lg.Debug().Err(err).Msg("relay media connect failed")
 		return nil, &CallTransportError{Op: "connect", Err: err}
@@ -149,6 +154,9 @@ func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChann
 		return nil, &CallTransportError{Op: "connect", Err: fmt.Errorf("bind udp: %w", err)}
 	}
 	cleanup = append(cleanup, udp.Close)
+	// The handshakes below run without a context; both fail once their socket is closed.
+	connected := context.AfterFunc(ctx, func() { _ = udp.Close() })
+	defer connected()
 	lg.Debug().Str("local_addr", udp.LocalAddr().String()).Msg("relay udp socket bound")
 
 	// 2. DTLS client (self-signed cert; skip server-cert verification).
@@ -183,6 +191,10 @@ func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChann
 	})
 	if err != nil {
 		return fail(fmt.Errorf("datachannel dial: %w", err))
+	}
+	cleanup = append(cleanup, dc.Close)
+	if !connected() {
+		return fail(ctx.Err())
 	}
 	lg.Debug().Str("label", DataChannelLabel).Msg("relay datachannel open")
 
