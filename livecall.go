@@ -292,6 +292,17 @@ func (c *Call) Reject() error { return c.eng.reject(c) }
 // Hangup ends the call (either direction) and tears down media.
 func (c *Call) Hangup() error { return c.eng.hangup(c) }
 
+// EndLocally ends the call on this device only: it tears down the call's media and state
+// and fires OnEnd with reason, as a terminate from the peer would, but sends nothing to
+// WhatsApp (Hangup sends a terminate, Reject a reject). It is for an incoming call that
+// another device of the same account answered while it rang here: a stanza from this
+// device could end the call on the device that took it. After Answer it still ends the
+// call while the <accept> waits for the caller's <mute_v2> (and that accept is then
+// never sent); once this device sent its <accept> the call is answered here, and
+// EndLocally does nothing. It reports whether it ended the call: false also once the
+// call ended.
+func (c *Call) EndLocally(reason string) bool { return c.eng.endLocally(c.id, reason) }
+
 // StartVideo requests an audio-to-video upgrade. Outbound video remains gated until
 // the peer acknowledges the transition with state 4 or state 1.
 func (c *Call) StartVideo() error {

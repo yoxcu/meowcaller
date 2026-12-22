@@ -76,6 +76,8 @@ type engineCall struct {
 
 	// The callee <accept> is deferred until the caller's <mute_v2> arrives.
 	acceptPending bool
+	// accepted: this device sent (or is sending) its <accept>; EndLocally then refuses.
+	accepted bool
 	// answered is set by Answer. An incoming group call is preaccepted when its offer
 	// arrives; until Answer it stays inert (no media, no key epoch of ours), so an
 	// integrator that never answers leaves it ringing instead of half joined.
@@ -687,6 +689,9 @@ func (e *engine) answer(c *Call) error {
 		if err != nil {
 			return err
 		}
+		e.mu.Lock()
+		m.accepted = true
+		e.mu.Unlock()
 		if err = e.transmitCallNode(context.Background(), accept); err != nil {
 			return fmt.Errorf("meowcaller: send group accept: %w", err)
 		}
@@ -724,7 +729,7 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
 		return
 	}
 	isVideo := m.localVideo || m.remoteVideo
-	m.acceptPending = false
+	m.acceptPending, m.accepted = false, true
 	e.mu.Unlock()
 
 	accept := signaling.BuildAccept(&signaling.AcceptParams{
@@ -1280,6 +1285,22 @@ func (e *engine) onVideoStanza(v *waBinary.Node) {
 func (e *engine) onTerminate(callID, reason string) {
 	e.c.log.Info().Str("call_id", callID).Str("reason", reason).Msg("call terminated")
 	e.finishCall(callID, reason)
+}
+
+// endLocally is Call.EndLocally: finishCall, unless the call is gone or this device has
+// sent its <accept>. The check and the cancelled pending accept are one step under e.mu,
+// so a <mute_v2> handled meanwhile finds nothing to send (sendAccept).
+func (e *engine) endLocally(callID, reason string) bool {
+	e.mu.Lock()
+	m := e.calls[callID]
+	if m == nil || m.accepted {
+		e.mu.Unlock()
+		return false
+	}
+	m.acceptPending = false
+	e.mu.Unlock()
+	e.finishCall(callID, reason)
+	return true
 }
 
 func (e *engine) finishCall(callID, reason string) {
