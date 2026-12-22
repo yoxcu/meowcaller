@@ -7,10 +7,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/polymorfa/hypermeow/types"
 	"github.com/purpshell/meowcaller/mlow"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/rs/zerolog"
+	"github.com/polymorfa/hypermeow/types"
 )
 
 // participantVoice is one member's sending side: MLow at hz through its own SRTP pipeline.
