@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+
+	"github.com/polymorfa/hypermeow/types"
 )
 
 // Audio in meowcaller is 16 kHz mono float32 PCM carried in 60 ms frames — the rate
@@ -37,6 +39,24 @@ type AudioSink interface {
 	WriteFrame(frame []float32) error
 	// Close flushes and releases the sink. Safe to call more than once.
 	Close() error
+}
+
+// ParticipantAudioFrame is one authenticated audio packet, decoded, attributed to a
+// participant device. PCM is shared with the library's own playout: read it only; the
+// library does not reuse it, so it may be retained. It is empty when the decoder made
+// nothing of the packet.
+type ParticipantAudioFrame struct {
+	ParticipantID string
+	Sender        types.JID
+	Device        types.JID
+	PID           uint32
+	HasPID        bool
+	SSRC          uint32
+	// SequenceNumber and RTPTimestamp (16 kHz) are the sender's. Packets are delivered as
+	// they arrive, late and repeated ones too.
+	SequenceNumber uint16
+	RTPTimestamp   uint32
+	PCM            []float32
 }
 
 // SinkFunc adapts a plain function to an AudioSink (Close is a no-op).

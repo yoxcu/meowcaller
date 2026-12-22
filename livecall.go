@@ -33,6 +33,7 @@ type Call struct {
 	onVideoState              func(VideoState)
 	onVideoKeyframeRequest    func()
 	onParticipantVideoFrame   func(ParticipantVideoFrame)
+	onParticipantAudio        func(ParticipantAudioFrame)
 	onReaction                func(CallReaction)
 	groupState                *GroupCallState
 	onGroupState              func(GroupCallState)
@@ -659,6 +660,30 @@ func (c *Call) dispatchParticipantVideoFrame(frame ParticipantVideoFrame) bool {
 	}
 	fn(cloneParticipantVideoFrame(frame))
 	return true
+}
+
+// OnParticipantAudio registers a callback for each authenticated audio packet, decoded,
+// with the participant it came from, in a direct call too. It is additive to Receive,
+// whose sink gets the participants' mix in a group call. It runs on the relay receive
+// loop, before OnReady for a call's first packet: it must not block.
+func (c *Call) OnParticipantAudio(fn func(ParticipantAudioFrame)) {
+	c.mu.Lock()
+	c.onParticipantAudio = fn
+	c.mu.Unlock()
+}
+
+func (c *Call) dispatchParticipantAudio(audio decodedParticipantAudio) {
+	c.mu.Lock()
+	fn := c.onParticipantAudio
+	c.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	fn(ParticipantAudioFrame{
+		ParticipantID: audio.ParticipantID, Sender: audio.UserJID, Device: audio.DeviceJID,
+		PID: audio.PID, HasPID: audio.HasPID, SSRC: audio.SSRC,
+		SequenceNumber: audio.Sequence, RTPTimestamp: audio.Timestamp, PCM: audio.PCM,
+	})
 }
 
 // OnReaction registers a callback for emoji reactions targeting this call.

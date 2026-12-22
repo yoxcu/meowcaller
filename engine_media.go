@@ -1098,28 +1098,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			"seq": vh.SequenceNumber, "samples": len(audio.PCM),
 			"pcm_rms": rmsFloat32(audio.PCM), "participant_id": audio.ParticipantID,
 		})
-		mixedMode := groupMixing.Load()
-		playoutLocked := false
-		if !mixedMode {
-			audioPlayoutMu.Lock()
-			playoutLocked = true
-			mixedMode = groupMixing.Load()
-		}
-		if mixedMode {
-			audioMixer.Add(audio.ParticipantID, audio.PCM)
-		} else {
-			_, sink := callPlayerSink(call)
-			playoutStarted, playoutErr := audioPlayout.Push(audio.Timestamp, audio.PCM, sink)
-			if playoutErr != nil {
-				log.Warn().Err(playoutErr).Msg("failed to write timestamp-aligned WhatsApp audio")
-			}
-			if playoutStarted {
-				log.Info().Int("prefill_ms", audioPlayoutPrefillSamples*1000/SampleRate).Msg("started timestamp-aligned inbound audio playout")
-			}
-		}
-		if playoutLocked {
-			audioPlayoutMu.Unlock()
-		}
+		deliverParticipantAudio(call, audio, audioMixer, audioPlayout, &audioPlayoutMu, &groupMixing, log)
 		if rtpIn++; rtpIn == 1 {
 			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
 			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
@@ -1130,6 +1109,39 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				}
 			}
 		}
+	}
+}
+
+// deliverParticipantAudio hands one decoded packet on: to the call's OnParticipantAudio
+// callback, then to the mixer once several participants are active (groupMixing), else to
+// the timestamped playout of the call's sink. The callback comes before that choice, so
+// the switch to mixing does not show in it.
+func deliverParticipantAudio(
+	call *Call,
+	audio decodedParticipantAudio,
+	mixer *participantAudioMixer,
+	playout *audioPlayoutBuffer,
+	playoutMu *sync.Mutex,
+	groupMixing *atomic.Bool,
+	log zerolog.Logger,
+) {
+	if call != nil {
+		call.dispatchParticipantAudio(audio)
+	}
+	// The switch to mixing drains the playout under this lock.
+	playoutMu.Lock()
+	defer playoutMu.Unlock()
+	if groupMixing.Load() {
+		mixer.Add(audio.ParticipantID, audio.PCM)
+		return
+	}
+	_, sink := callPlayerSink(call)
+	started, err := playout.Push(audio.Timestamp, audio.PCM, sink)
+	if err != nil {
+		log.Warn().Err(err).Msg("failed to write timestamp-aligned WhatsApp audio")
+	}
+	if started {
+		log.Info().Int("prefill_ms", audioPlayoutPrefillSamples*1000/SampleRate).Msg("started timestamp-aligned inbound audio playout")
 	}
 }
 

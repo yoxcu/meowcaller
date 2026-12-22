@@ -24,6 +24,7 @@ type decodedParticipantAudio struct {
 	PID           uint32
 	HasPID        bool
 	SSRC          uint32
+	Sequence      uint16
 	Timestamp     uint32
 	PCM           []float32
 }
@@ -898,6 +899,6 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 		ParticipantID: receiver.participantID,
 		UserJID:       receiver.userJID, DeviceJID: receiver.deviceJID,
 		PID: receiver.pid, HasPID: receiver.hasPID, SSRC: authenticatedHeader.Ssrc,
-		Timestamp: authenticatedHeader.Timestamp, PCM: pcm,
+		Sequence: authenticatedHeader.SequenceNumber, Timestamp: authenticatedHeader.Timestamp, PCM: pcm,
 	}, true
 }
