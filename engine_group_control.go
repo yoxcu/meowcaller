@@ -196,6 +196,13 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 	stored := cloneGroupCallUpdate(update)
 	receivers := m.groupReceivers
 	e.mu.Unlock()
+	state := groupCallStateFromUpdate(stored, e.c.groupSelfJIDs())
+	members := 0
+	for _, p := range state.Participants {
+		if !p.Self {
+			members++
+		}
+	}
 
 	if receivers != nil {
 		if err := receivers.ApplyGroupUpdate(stored); err != nil {
@@ -217,6 +224,9 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 		e.mu.Unlock()
 		return false
 	}
+	// A call placed, joined or offered as a group call has group set before its first
+	// roster; a second member besides us makes a 1:1 call one, for good.
+	m.peerOnly = (m.peerOnly || !m.group) && members < 2
 	m.group = true
 	m.groupUpdate = &stored
 	if !update.CallCreator.IsEmpty() {
@@ -245,7 +255,7 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 				call.setWaitingRoomState(state)
 			}
 		}
-		call.setGroupState(groupCallStateFromUpdate(stored, e.c.groupSelfJIDs()))
+		call.setGroupState(state)
 	}
 	e.maybeStartMedia(update.CallID)
 	return true
