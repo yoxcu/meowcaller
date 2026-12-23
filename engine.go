@@ -67,7 +67,7 @@ type engineCall struct {
 	appDataTx         *appDataSender
 	rekeyPeer         func(string) error
 	group             bool
-	peerOnly          bool // group only by rosters that named nobody but the peer: still a 1:1 call to onReject
+	peerOnly          bool // group only by rosters that named nobody but the peer: still a 1:1 call (multiParty)
 	groupUpdate       *groupCallUpdate
 	groupReceivers    *participantReceiveRegistry
 	groupRawEpoch     []byte
@@ -93,6 +93,10 @@ type engineCall struct {
 	// unanswered; Answer fans it out.
 	pendingRekey *groupCallUpdate
 }
+
+// multiParty reports whether m is a call of more than the peer and us: placed, joined or
+// offered as a group call, or a 1:1 call that got a second member. The caller holds e.mu.
+func (m *engineCall) multiParty() bool { return m.group && !m.peerOnly }
 
 // unansweredGroupInvite reports whether m is an incoming group call that Answer has
 // not accepted yet. The caller holds e.mu.
@@ -1019,7 +1023,7 @@ func (e *engine) onReject(ev *events.CallReject) {
 	// A member's decline leaves a group call we are in, ours or answered, running. An
 	// incoming one that still rings ends as a 1:1 call does: the decline is likely our
 	// own other device's. So does a 1:1 call whose rosters named only the peer.
-	member := m.group && !m.peerOnly && !m.unansweredGroupInvite()
+	member := m.multiParty() && !m.unansweredGroupInvite()
 	e.mu.Unlock()
 	if member {
 		e.c.log.Info().
@@ -1267,9 +1271,11 @@ func (e *engine) onVideoStanza(v *waBinary.Node) {
 	case signaling.VideoStateDisabled, signaling.VideoStateStopped:
 		m.remoteVideo = false
 	case signaling.VideoStateUpgradeAccept:
-		m.localVideo = true
-		m.videoGate = false
-		announceEnabled = true
+		if !m.multiParty() { // no one member of a group call turns our camera on for all
+			m.localVideo = true
+			m.videoGate = false
+			announceEnabled = true
+		}
 	case signaling.VideoStateUpgradeReject, signaling.VideoStateUpgradeCancel:
 		m.peerVideoUpgrade = false
 		if m.videoGate {
