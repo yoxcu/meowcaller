@@ -483,6 +483,30 @@ func TestGroupCallRelayMovesAgain(t *testing.T) {
 	})
 }
 
+// Who is in the call can change without a new relay allocation: the relay is told at once,
+// and the keepalive goes on with the new subscription.
+func TestGroupCallTellsItsRelayWhoJoined(t *testing.T) {
+	mt := newMoveTest(t)
+	a := mt.start()
+	at := time.Now()
+	mt.roster(2, true, "")
+	a.allocateFor(t, "token of "+relayA, 2)
+	if late := time.Since(at); late > 600*time.Millisecond { // the tick is about 0.9 s away
+		t.Errorf("subscribed %s after the roster, not at once", late)
+	}
+	for n := 0; n < 2; {
+		p := a.next(t)
+		if kind, ok := stun.StunMessageType(p); ok && kind == stun.MsgAllocateRequest {
+			if _, pids := allocateContent(p); !slices.Equal(pids, []uint32{2}) {
+				t.Fatalf("a keepalive subscribes to %v", pids)
+			}
+			n++
+		}
+	}
+	mt.roster(3, false, "")
+	a.allocateFor(t, "token of "+relayA)
+}
+
 // A relay that cannot be reached ends the call once, for us and for the others.
 func TestGroupCallEndsWhenItsNewRelayIsUnreachable(t *testing.T) {
 	mt := newMoveTest(t)

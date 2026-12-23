@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/purpshell/meowcaller/rtp"
@@ -17,6 +18,7 @@ type groupRelayAllocateState struct {
 	key           []byte
 	endpoint      relayAddress // where the group allocation went
 	transactionID uint32
+	pids          []uint32 // whose streams it asks for
 	hasGroup      bool
 	hbhFECSSRCs   [2]uint32
 }
@@ -69,7 +71,10 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 		endpoint.addresses[0].ipv4 == "" || endpoint.addresses[0].port == 0 {
 		return false, fmt.Errorf("meowcaller: active relay endpoint is incomplete")
 	}
-	if s.hasGroup && relayUpdate.TransactionID <= s.transactionID && s.endpoint == endpoint.addresses[0] {
+	// A member's PID can come without a new relay allocation; the relay forwards their
+	// streams only once we ask for them.
+	if s.hasGroup && relayUpdate.TransactionID <= s.transactionID && s.endpoint == endpoint.addresses[0] &&
+		slices.Equal(s.pids, participantPIDs) {
 		return false, nil
 	}
 	if len(relayUpdate.Key) == 0 {
@@ -108,6 +113,7 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	s.key = append(s.key[:0], relayUpdate.Key...)
 	s.endpoint = endpoint.addresses[0]
 	s.transactionID = relayUpdate.TransactionID
+	s.pids = slices.Clone(participantPIDs)
 	s.hasGroup = true
 	return true, nil
 }
