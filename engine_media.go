@@ -526,6 +526,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				"frame": txCount, "frame_samples": len(frame), "pcm_rms": rmsFloat32(frame),
 				"payload_len": len(payload), "packet_len": len(packet),
 			})
+			if call.losesMedia() {
+				continue
+			}
 			if _, err := ch.Send(packet); err != nil {
 				return
 			}
@@ -592,7 +595,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	vsender := &videoSender{
 		pipe: txVideoPipe, stream: rtp.NewVideoRtpStream(videoSelfSsrc, defaultVideoRtpStepSamples),
 		ch: ch, ssrc: videoSelfSsrc, callID: callID, keyframeRequired: true,
-		log: log, diag: e.c.diag,
+		log: log, diag: e.c.diag, call: call,
 	}
 	txAppDataPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, appDataSelfSsrc, FrameSamples, WithLogger(log), WithJIDFormatter(e.c.names))
 	if err != nil {
@@ -1284,6 +1287,7 @@ func videoRtpDurationSamples(duration time.Duration) uint32 {
 // NOT VALIDATED: the video send media path is unproven.
 type videoSender struct {
 	mu               sync.Mutex
+	call             *Call // for SetMediaPaused
 	pipe             *MediaPipeline
 	stream           *rtp.VideoRtpStream
 	ch               *relayLink
@@ -1533,6 +1537,16 @@ func (vs *videoSender) requestKeyframe() {
 	vs.mu.Unlock()
 }
 
+// waitsForKeyframe reports whether an open sender drops everything until an IDR.
+func (vs *videoSender) waitsForKeyframe() bool {
+	if vs == nil {
+		return false
+	}
+	vs.mu.Lock()
+	defer vs.mu.Unlock()
+	return vs.active && !vs.sendGated && vs.keyframeRequired
+}
+
 // send fragments one Annex-B access unit into PT-97 RTP packets (marker on the last) and
 // sends them to the relay.
 func (vs *videoSender) send(au []byte, duration time.Duration) {
@@ -1542,6 +1556,10 @@ func (vs *videoSender) send(au []byte, duration time.Duration) {
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
 	if vs.ch == nil {
+		return
+	}
+	if vs.call.losesMedia() {
+		vs.keyframeRequired = true // the frames after this one refer to it
 		return
 	}
 	packets := vs.protectAccessUnitLocked(au, duration)
