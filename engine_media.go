@@ -808,7 +808,46 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}()
 
 	buf := make([]byte, 1500)
-	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
+	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid, carriedIn uint64
+	// heardAudio takes one decoded audio packet, sent alone or carried by another packet.
+	heardAudio := func(audio decodedParticipantAudio) {
+		audioReception.Observe(audio.SSRC, audio.Sequence, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
+		e.c.diag.Emit("rtp", map[string]any{
+			"event": "in", "ssrc": audio.SSRC, "seq": audio.Sequence,
+			"ts": audio.Timestamp, "pt": audio.PayloadType, "marker": audio.Marker,
+			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
+		})
+		e.c.diag.Emit("srtp", map[string]any{
+			"event": "frame_authenticated", "ssrc": audio.SSRC, "seq": audio.Sequence,
+			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
+		})
+		e.c.diag.Emit("media_in", map[string]any{
+			"seq": audio.Sequence, "samples": len(audio.PCM),
+			"pcm_rms": rmsFloat32(audio.PCM), "participant_id": audio.ParticipantID,
+		})
+		deliverParticipantAudio(call, audio, audioMixer, audioPlayout, &audioPlayoutMu, &groupMixing, log)
+		if rtpIn++; rtpIn == 1 {
+			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
+			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
+			if call != nil {
+				call.setPhase(CallPhaseActive)
+				if fn := call.onReadyFn(); fn != nil {
+					fn()
+				}
+			}
+		}
+	}
+	// carriedAudio is the voice inside packets of other streams, which the audio stream then
+	// lacks; its first packet is logged.
+	carriedAudio := func(audio *decodedParticipantAudio) {
+		if audio == nil {
+			return
+		}
+		if carriedIn++; carriedIn == 1 {
+			log.Info().Uint32("ssrc", audio.SSRC).Msg("first audio carried inside another stream's packet")
+		}
+		heardAudio(*audio)
+	}
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -974,6 +1013,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				e.c.diag.Emit("video", map[string]any{"event": "unprotect_failed", "ssrc": vh.Ssrc, "seq": vh.SequenceNumber})
 				continue
 			}
+			carriedAudio(media.Audio)
 			vh = media.Header
 			videoState := videoReceiveStates[media.receiver]
 			if videoState == nil {
@@ -1064,6 +1104,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			continue
 		}
 		if kind != mediaPayloadAudio {
+			carriedAudio(audioReceivers.UnprotectAuxiliary(pkt))
 			log.Debug().Uint8("payload_type", vh.PayloadType).Uint32("ssrc", vh.Ssrc).Msg("dropping unknown RTP payload")
 			e.c.diag.Emit("rtp", map[string]any{
 				"event": "unknown_payload", "pt": vh.PayloadType, "ssrc": vh.Ssrc,
@@ -1079,31 +1120,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			e.c.diag.Emit("srtp", map[string]any{"event": "unprotect_failed", "ssrc": vh.Ssrc, "bytes": n})
 			continue
 		}
-		audioReception.Observe(audio.SSRC, vh.SequenceNumber, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
-		e.c.diag.Emit("rtp", map[string]any{
-			"event": "in", "ssrc": audio.SSRC, "seq": vh.SequenceNumber,
-			"ts": audio.Timestamp, "pt": vh.PayloadType, "marker": vh.Marker,
-			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
-		})
-		e.c.diag.Emit("srtp", map[string]any{
-			"event": "frame_authenticated", "ssrc": audio.SSRC, "seq": vh.SequenceNumber,
-			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
-		})
-		e.c.diag.Emit("media_in", map[string]any{
-			"seq": vh.SequenceNumber, "samples": len(audio.PCM),
-			"pcm_rms": rmsFloat32(audio.PCM), "participant_id": audio.ParticipantID,
-		})
-		deliverParticipantAudio(call, audio, audioMixer, audioPlayout, &audioPlayoutMu, &groupMixing, log)
-		if rtpIn++; rtpIn == 1 {
-			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
-			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
-			if call != nil {
-				call.setPhase(CallPhaseActive)
-				if fn := call.onReadyFn(); fn != nil {
-					fn()
-				}
-			}
-		}
+		heardAudio(audio)
 	}
 }
 

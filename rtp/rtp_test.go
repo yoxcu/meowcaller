@@ -436,3 +436,39 @@ func TestRtcpClassification(t *testing.T) {
 		t.Error("marker-set H.264 RTP must not classify as RTCP")
 	}
 }
+
+// carrierHeader is a video header with extra extension words.
+func carrierHeader(profile uint16, words ...byte) []byte {
+	h := EncodeRtpHeader(&RtpHeader{PayloadType: RtpPayloadTypeH264, VideoExtension: &VideoRtpExtension{}})
+	binary.BigEndian.PutUint16(h[12:], profile)
+	binary.BigEndian.PutUint16(h[14:], binary.BigEndian.Uint16(h[14:])+uint16(len(words)/4))
+	return append(h, words...)
+}
+
+func TestSplitCarriedAudio(t *testing.T) {
+	padded := carrierHeader(WhatsappRtpExtensionProfile, 0x71, 0, 4, 0)
+	padded[0] |= 0x20
+	payload := []byte{1, 2, 3, 2, 9, 8, 7}
+	for _, c := range []struct {
+		name         string
+		packet       []byte
+		media, audio int // bytes of payload; audio counts from the end
+	}{
+		{"none", carrierHeader(WhatsappRtpExtensionProfile), 7, 0},
+		{"after padding", carrierHeader(WhatsappRtpExtensionProfile, 0, 0x71, 0, 4), 4, 3},
+		{"standard profile", carrierHeader(0xbede, 0x71, 0, 4, 0), 4, 3},
+		{"another profile", carrierHeader(0x1000, 0x71, 0, 4, 0), 7, 0},
+		{"offset zero", carrierHeader(WhatsappRtpExtensionProfile, 0x71, 0, 0, 0), 7, 0},
+		{"nothing behind", carrierHeader(WhatsappRtpExtensionProfile, 0x71, 0, 7, 0), 7, 0},
+		{"wrong length", carrierHeader(WhatsappRtpExtensionProfile, 0x70, 4, 0, 0), 7, 0},
+		{"cut element", carrierHeader(WhatsappRtpExtensionProfile, 0, 0, 0, 0x71), 7, 0},
+		{"after the end mark", carrierHeader(WhatsappRtpExtensionProfile, 0xf0, 0x71, 0, 4), 7, 0},
+		{"RTP padding", padded, 2, 3},
+		{"no extension", []byte{0x80, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 7, 0},
+	} {
+		media, audio := SplitCarriedAudio(c.packet, payload)
+		if !bytes.Equal(media, payload[:c.media]) || !bytes.Equal(audio, payload[7-c.audio:]) || (c.audio == 0) != (audio == nil) {
+			t.Errorf("%s: media %v, audio %v", c.name, media, audio)
+		}
+	}
+}

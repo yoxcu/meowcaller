@@ -1,6 +1,7 @@
 package meowcaller
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -338,6 +339,12 @@ func (p *MediaPipeline) SenderStats() rtp.RtcpSenderStats {
 // decrypts the payload, guessing the ROC from the recv tracker. ok=false on a
 // malformed or unauthenticated packet.
 func (p *MediaPipeline) UnprotectAudio(packet []byte) (rtp.RtpHeader, []byte, bool) {
+	return p.unprotect(packet, &p.recvRoc)
+}
+
+// unprotect is UnprotectAudio with the ROC state of another stream of the same peer: all
+// of a peer's streams share the keys.
+func (p *MediaPipeline) unprotect(packet []byte, tracker *srtp.RecvRocTracker) (rtp.RtpHeader, []byte, bool) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/src/voip/session.rs#L155-L175
 	if len(packet) < 12+p.warpMITagLen {
 		p.log.Debug().Int("packet_bytes", len(packet)).Int("min_bytes", 12+p.warpMITagLen).Msg("unprotect: packet too short")
@@ -356,14 +363,14 @@ func (p *MediaPipeline) UnprotectAudio(packet []byte) (rtp.RtpHeader, []byte, bo
 	}
 	p.recvMu.Lock()
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/2f001b5a3d6374cc5cf7177792c2a81f87a54080/wacore/src/voip/session.rs#L239-L250
-	roc := p.recvRoc.EstimateRoc(header.SequenceNumber)
+	roc := tracker.EstimateRoc(header.SequenceNumber)
 	tag := packet[len(withoutTag):]
 	if !srtp.VerifyWarpMITag(p.recvKeys.AuthKey[:], withoutTag, roc, p.warpMITagLen, tag, p.log) {
 		p.recvMu.Unlock()
 		p.log.Debug().Uint32("ssrc", header.Ssrc).Uint16("seq", header.SequenceNumber).Uint32("roc", roc).Msg("unprotect: WARP MI authentication failed")
 		return rtp.RtpHeader{}, nil, false
 	}
-	p.recvRoc.CommitRoc(roc, header.SequenceNumber)
+	tracker.CommitRoc(roc, header.SequenceNumber)
 	plain, err := srtp.CryptPayload(&p.recvKeys, header.Ssrc, header.SequenceNumber, roc, withoutTag[headerLen:])
 	p.recvMu.Unlock()
 	if err != nil {
@@ -373,4 +380,20 @@ func (p *MediaPipeline) UnprotectAudio(packet []byte) (rtp.RtpHeader, []byte, bo
 	p.log.Trace().Uint32("ssrc", header.Ssrc).Uint16("seq", header.SequenceNumber).Uint32("roc", roc).
 		Int("plain_bytes", len(plain)).Msg("unprotected audio frame")
 	return header, plain, true
+}
+
+// acceptCarried counts seq, an audio packet that arrived inside an authenticated packet of
+// another stream, in the audio stream's ROC state, so that audio sent alone after a wrap
+// that only carried packets saw is still read. It reports false for a sequence number from
+// before the stream's start.
+func (p *MediaPipeline) acceptCarried(seq uint16) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/42d44661f1d430f9277df7d6afff939e4a70ede7/wacore/src/voip/session.rs#L734-L753
+	p.recvMu.Lock()
+	defer p.recvMu.Unlock()
+	roc := p.recvRoc.EstimateRoc(seq)
+	if roc == math.MaxUint32 {
+		return false
+	}
+	p.recvRoc.CommitRoc(roc, seq)
+	return true
 }
