@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -108,36 +109,52 @@ func (e *engine) maybeStartMedia(callID string) {
 	e.c.log.Info().Str("call_id", callID).Msg("starting media")
 	go func() {
 		defer clear(callKey)
-		if err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound); err != nil {
+		defer cancel() // what the loop started ends with it, also when the call goes on
+		err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound)
+		if err != nil {
 			e.c.log.Warn().Err(err).Str("call_id", callID).Msg("media ended")
+		}
+		// Any other loss of the media is left to whoever placed the call, as before.
+		if errors.Is(err, errGroupRelayLost) && call != nil && e.lookup(callID) == m {
+			if err = e.terminate(call, "media_lost"); err != nil {
+				e.c.log.Warn().Err(err).Str("call_id", callID).Msg("telling the group that we left failed")
+			}
 		}
 	}()
 }
 
+// dialRelay opens the relay DataChannel to ep.
+func (e *engine) dialRelay(ctx context.Context, ep *relayEndpoint) (relayChannel, error) {
+	addr := &net.UDPAddr{IP: net.ParseIP(ep.addresses[0].ipv4), Port: int(ep.addresses[0].port)}
+	e.c.log.Info().Str("relay_name", ep.relayName).Str("addr", addr.String()).Msg("connecting media transport to relay")
+	e.c.diag.Emit("relay", map[string]any{
+		"event": "endpoint", "relay_name": ep.relayName,
+		"ipv4": ep.addresses[0].ipv4, "port": ep.addresses[0].port, "token_id": ep.tokenID,
+	})
+	ctx, cancel := context.WithTimeout(ctx, relayConnectTimeout)
+	defer cancel()
+	ch, err := e.connectRelay(ctx, addr)
+	if err != nil {
+		return nil, fmt.Errorf("relay connect: %w", err)
+	}
+	e.c.log.Info().Str("relay_name", ep.relayName).Msg("relay DataChannel open")
+	return ch, nil
+}
+
 // connectAndAllocate opens the relay DataChannel and sends the STUN allocate, returning
-// the channel and the allocate bytes (re-sent by the keepalive).
+// the channel as a link and the allocate bytes (re-sent by the keepalive).
 //
 // NOT VALIDATED: live-relay only.
-func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound bool) (*relay.RelayMediaChannel, []byte, error) {
+func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound bool) (*relayLink, []byte, error) {
 	log := e.c.log
 	ep := getMediaRelayEndpoint(rd, inbound)
 	if ep == nil || len(ep.addresses) == 0 {
 		return nil, nil, fmt.Errorf("relay has no usable endpoint")
 	}
-	addr := &net.UDPAddr{IP: net.ParseIP(ep.addresses[0].ipv4), Port: int(ep.addresses[0].port)}
-	log.Info().Str("relay_name", ep.relayName).Str("addr", addr.String()).Msg("connecting media transport to relay")
-	e.c.diag.Emit("relay", map[string]any{
-		"event": "endpoint", "relay_name": ep.relayName,
-		"ipv4": ep.addresses[0].ipv4, "port": ep.addresses[0].port, "token_id": ep.tokenID,
-	})
-
-	dialCtx, cancel := context.WithTimeout(ctx, relayConnectTimeout)
-	defer cancel()
-	ch, err := relay.ConnectRelayMedia(dialCtx, addr, relay.WithLogger(log))
+	ch, err := e.dialRelay(ctx, ep)
 	if err != nil {
-		return nil, nil, fmt.Errorf("relay connect: %w", err)
+		return nil, nil, err
 	}
-	log.Info().Str("relay_name", ep.relayName).Msg("relay DataChannel open")
 
 	if int(ep.tokenID) >= len(rd.relayTokens) || rd.relayTokens[ep.tokenID] == nil {
 		ch.Close()
@@ -170,7 +187,23 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 		"tx_id_hex":    hex.EncodeToString(tx[:]),
 		"stream_ssrcs": streamSsrcs,
 	})
-	return ch, allocate, nil
+	return newRelayLink(ch, ep), allocate, nil
+}
+
+// sendConsentPing sends the ping (0x0801) that goes out together with a relay's first
+// allocate and BEFORE any RTP. The relay won't forward the peer's media until consent
+// (ping → pong) is established; RTP sent before the first ping is dropped and the relay
+// never bridges.
+func (e *engine) sendConsentPing(send func([]byte) (int, error)) error {
+	var tx [12]byte
+	_, _ = rand.Read(tx[:])
+	ping := stun.BuildWhatsappPing(tx, e.c.log)
+	_, err := send(ping[:])
+	e.c.diag.Emit("stun", map[string]any{
+		"event": "consent_ping_sent", "tx_id_hex": hex.EncodeToString(tx[:]),
+		"ping_hex": hex.EncodeToString(ping[:]),
+	})
+	return err
 }
 
 // runMedia runs the per-frame media loop over the relay DataChannel: the Player's frames
@@ -216,26 +249,22 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	defer ch.Close()
+	defer ch.close(nil)
+	// A hangup ends the receive loop also on a relay that sends nothing (any more).
+	defer context.AfterFunc(ctx, func() { ch.close(ctx.Err()) })()
+	relayNudge := make(chan struct{}, 1)
+	e.mu.Lock()
+	if m := e.calls[callID]; m != nil {
+		m.relayNudge = relayNudge
+	}
+	e.mu.Unlock()
 	allocateState := newGroupRelayAllocateStateWithHBHFEC(
 		allocate,
 		rd.relayKeyASCII,
 		[2]uint32{hbhFECTXSSRC, hbhFECRXSSRC},
 	)
 
-	// Send a consent ping (0x0801) immediately, together with the allocate and BEFORE any
-	// RTP. The relay won't forward the peer's media until consent (ping → pong) is
-	// established; RTP sent before the first ping is dropped and the relay never bridges.
-	{
-		var ptx [12]byte
-		_, _ = rand.Read(ptx[:])
-		initPing := stun.BuildWhatsappPing(ptx, log)
-		_, _ = ch.Send(initPing[:])
-		e.c.diag.Emit("stun", map[string]any{
-			"event": "consent_ping_sent", "tx_id_hex": hex.EncodeToString(ptx[:]),
-			"ping_hex": hex.EncodeToString(initPing[:]),
-		})
-	}
+	_ = e.sendConsentPing(ch.Send)
 
 	log.Info().
 		Str("self_lid", e.c.names.text(selfLID)).
@@ -463,90 +492,6 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		}
 	}()
 
-	// Keepalive: re-send the Allocate AND a WhatsApp ping (0x0801) ~1 Hz. This matches the
-	// working capture exactly — allocate+ping every second, NO STUN binding-requests at
-	// all; the relay answers allocate-success + pong and bridges the peer's media.
-	// Binding-requests instead flip the relay into ICE-consent mode and the bridge never
-	// forms.
-	go func() {
-		t := time.NewTicker(time.Second)
-		defer t.Stop()
-		var tickCount uint64
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			}
-			var tx [12]byte
-			_, _ = rand.Read(tx[:])
-			ping := stun.BuildWhatsappPing(tx, log)
-			allocateSent := false
-			e.mu.Lock()
-			currentCall := e.calls[callID]
-			if currentCall != nil && currentCall.group {
-				groupMode.Store(true)
-			}
-			e.mu.Unlock()
-			if groupMode.Load() {
-				e.mu.Lock()
-				current := e.calls[callID]
-				var update *groupCallUpdate
-				if current != nil && current.groupUpdate != nil {
-					cloned := cloneGroupCallUpdate(*current.groupUpdate)
-					update = &cloned
-				}
-				e.mu.Unlock()
-				if update != nil && update.Relay != nil {
-					var relayTx [12]byte
-					if _, err := rand.Read(relayTx[:]); err == nil {
-						endpoint := getMediaRelayEndpoint(rd, inbound)
-						allocateSent, err = allocateState.ApplyWithSubscriptions(
-							endpoint,
-							update.Relay,
-							streamSsrcs,
-							appDataSelfSsrc,
-							connectedRemoteParticipantPIDs(*update, audioReceivers.selfID),
-							relayTx,
-							func(packet []byte) error {
-								_, sendErr := ch.Send(packet)
-								return sendErr
-							},
-						)
-						if err != nil {
-							log.Warn().Err(err).Str("call_id", callID).Msg("failed to refresh group relay allocation")
-						}
-					}
-				}
-				activeParticipantIDs := audioReceivers.ActiveParticipantIDs()
-				audioMixer.Retain(activeParticipantIDs)
-				if shouldStartParticipantMixing(activeParticipantIDs) && !groupMixing.Load() {
-					audioPlayoutMu.Lock()
-					_, sink := callPlayerSink(call)
-					if err := audioPlayout.Drain(sink); err != nil {
-						log.Warn().Err(err).Msg("failed to drain direct audio before group playout")
-					}
-					groupMixing.Store(true)
-					audioPlayoutMu.Unlock()
-				}
-			}
-			if !allocateSent {
-				if err := allocateState.SendCurrent(func(packet []byte) error {
-					_, sendErr := ch.Send(packet)
-					return sendErr
-				}); err != nil {
-					return
-				}
-			}
-			_, _ = ch.Send(ping[:])
-			tickCount++
-			e.c.diag.Emit("stun", map[string]any{
-				"event": "keepalive", "tick": tickCount,
-				"tx_id_hex": hex.EncodeToString(tx[:]), "ping_hex": hex.EncodeToString(ping[:]),
-			})
-		}
-	}()
-
 	// Send loop: frame-paced from connect, NOT gated on the Player. WhatsApp starts media
 	// on relay connection and the relay learns our SSRC from our FIRST RTP — it won't
 	// bridge the peer's media until it sees our stream. So we send silence frames until the
@@ -686,37 +631,40 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		e.mu.Unlock()
 	}()
 
+	// requestOurKeyframe holds our video for a fresh IDR and asks its source for one.
+	requestOurKeyframe := func() {
+		vsender.requestKeyframe()
+		if call != nil {
+			call.requestVideoKeyframe()
+		}
+	}
+	allocateGroup := func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (bool, error) {
+		var tx [12]byte
+		if _, err := rand.Read(tx[:]); err != nil {
+			return false, fmt.Errorf("generate group relay transaction ID: %w", err)
+		}
+		return allocateState.ApplyWithSubscriptions(
+			endpoint,
+			roster.Relay,
+			streamSsrcs,
+			appDataSelfSsrc,
+			connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID),
+			tx,
+			func(packet []byte) error {
+				_, err := send(packet)
+				return err
+			},
+		)
+	}
+
 	var audioReception rtp.RtcpReceptionStatsSet
 	var videoReception rtp.RtcpReceptionStatsSet
 	if groupMode.Load() {
-		e.mu.Lock()
-		current := e.calls[callID]
-		var update *groupCallUpdate
-		if current != nil && current.groupUpdate != nil {
-			cloned := cloneGroupCallUpdate(*current.groupUpdate)
-			update = &cloned
-		}
-		e.mu.Unlock()
-		if update == nil || update.Relay == nil {
+		if roster, _ := e.groupRelayRoster(callID); roster == nil {
 			return fmt.Errorf("meowcaller: group media started without an authoritative relay snapshot")
 		}
-		var relayTx [12]byte
-		if _, err := rand.Read(relayTx[:]); err != nil {
-			return fmt.Errorf("generate group relay transaction ID: %w", err)
-		}
-		_, err = allocateState.ApplyWithSubscriptions(
-			getMediaRelayEndpoint(rd, inbound),
-			update.Relay,
-			streamSsrcs,
-			appDataSelfSsrc,
-			connectedRemoteParticipantPIDs(*update, audioReceivers.selfID),
-			relayTx,
-			func(packet []byte) error {
-				_, sendErr := ch.Send(packet)
-				return sendErr
-			},
-		)
-		if err != nil {
+		// The relay can have moved while we were still dialling the first one.
+		if _, _, err = e.refreshGroupRelay(ctx, callID, ch, inbound, allocateGroup); err != nil {
 			return fmt.Errorf("send initial group relay allocation: %w", err)
 		}
 		audioReception.Retain(audioReceivers.ActiveAudioSSRCs())
@@ -725,6 +673,70 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		audioMixer.Retain(activeParticipantIDs)
 		groupMixing.Store(shouldStartParticipantMixing(activeParticipantIDs))
 	}
+
+	// Keepalive: re-send the Allocate AND a WhatsApp ping (0x0801) ~1 Hz. This matches the
+	// working capture exactly — allocate+ping every second, NO STUN binding-requests at
+	// all; the relay answers allocate-success + pong and bridges the peer's media.
+	// Binding-requests instead flip the relay into ICE-consent mode and the bridge never
+	// forms.
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		var tickCount uint64
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			case <-relayNudge:
+			}
+			var tx [12]byte
+			_, _ = rand.Read(tx[:])
+			ping := stun.BuildWhatsappPing(tx, log)
+			allocateSent := false
+			e.mu.Lock()
+			currentCall := e.calls[callID]
+			if currentCall != nil && currentCall.group {
+				groupMode.Store(true)
+			}
+			e.mu.Unlock()
+			if groupMode.Load() {
+				sent, moved, err := e.refreshGroupRelay(ctx, callID, ch, inbound, allocateGroup)
+				if err != nil {
+					log.Warn().Err(err).Str("call_id", callID).Msg("failed to refresh group relay allocation")
+				}
+				if moved {
+					requestOurKeyframe() // what was in flight to the old relay is lost
+				}
+				allocateSent = sent
+				activeParticipantIDs := audioReceivers.ActiveParticipantIDs()
+				audioMixer.Retain(activeParticipantIDs)
+				if shouldStartParticipantMixing(activeParticipantIDs) && !groupMixing.Load() {
+					audioPlayoutMu.Lock()
+					_, sink := callPlayerSink(call)
+					if err := audioPlayout.Drain(sink); err != nil {
+						log.Warn().Err(err).Msg("failed to drain direct audio before group playout")
+					}
+					groupMixing.Store(true)
+					audioPlayoutMu.Unlock()
+				}
+			}
+			if !allocateSent {
+				if err := allocateState.SendCurrent(func(packet []byte) error {
+					_, sendErr := ch.Send(packet)
+					return sendErr
+				}); err != nil {
+					return
+				}
+			}
+			_, _ = ch.Send(ping[:])
+			tickCount++
+			e.c.diag.Emit("stun", map[string]any{
+				"event": "keepalive", "tick": tickCount,
+				"tx_id_hex": hex.EncodeToString(tx[:]), "ping_hex": hex.EncodeToString(ping[:]),
+			})
+		}
+	}()
 
 	// WhatsApp associates the RTP streams with an SRTCP session. Periodic compound
 	// SR+SDES packets are required for the caller's video to start flowing to the
@@ -859,10 +871,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			keyframe := rtp.RtcpRequestsKeyframe(plain, videoSelfSsrc)
 			if keyframe {
-				vsender.requestKeyframe()
-				if call != nil {
-					call.requestVideoKeyframe()
-				}
+				requestOurKeyframe()
 				log.Debug().Uint32("video_ssrc", videoSelfSsrc).Msg("peer requested a video keyframe")
 			}
 			if reportSsrc, ntpSeconds, ntpFraction, ok := rtp.ParseSenderReportTiming(plain); ok {
@@ -1277,7 +1286,7 @@ type videoSender struct {
 	mu               sync.Mutex
 	pipe             *MediaPipeline
 	stream           *rtp.VideoRtpStream
-	ch               *relay.RelayMediaChannel
+	ch               *relayLink
 	ssrc             uint32
 	callID           string
 	frame            uint64

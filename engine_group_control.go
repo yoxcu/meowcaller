@@ -330,6 +330,10 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 	call := m.call
 	waitingRoomCancel := m.waitingRoomCancel
 	m.waitingRoomCancel = nil
+	select {
+	case m.relayNudge <- struct{}{}:
+	default: // one is waiting already, or no media runs (nil)
+	}
 	e.mu.Unlock()
 	e.c.log.Debug().
 		Str("call_id", update.CallID).

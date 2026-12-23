@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/purpshell/meowcaller/relay"
 	"github.com/purpshell/meowcaller/signaling"
 	"github.com/polymorfa/hypermeow"
 	waBinary "github.com/polymorfa/hypermeow/binary"
@@ -37,6 +39,8 @@ type engine struct {
 	sendCallNode    func(context.Context, waBinary.Node) error
 	requestCallNode func(context.Context, waBinary.Node, string) (*waBinary.Node, error)
 	rawCallHookErr  error
+	// connectRelay opens a relay media channel; tests have relays of their own.
+	connectRelay func(context.Context, *net.UDPAddr) (relayChannel, error)
 }
 
 // engineCall is the engine's per-call state: the public Call handle plus the inputs
@@ -72,6 +76,7 @@ type engineCall struct {
 	groupRekeyTxID    uint32 // the rekey request being answered, 0: none
 	started           bool
 	cancel            context.CancelFunc // tears down this call's media goroutine
+	relayNudge        chan struct{}      // holds one; wakes the media's relay refresh before its next tick
 	waitingRoomCancel context.CancelFunc
 	inviteSelfDevice  groupCallDevice
 	invitePeerDevice  groupCallDevice
@@ -98,6 +103,13 @@ func (m *engineCall) unansweredGroupInvite() bool {
 // newEngine creates the engine for a Client.
 func newEngine(c *Client) *engine {
 	e := &engine{c: c, calls: map[string]*engineCall{}}
+	e.connectRelay = func(ctx context.Context, addr *net.UDPAddr) (relayChannel, error) {
+		ch, err := relay.ConnectRelayMedia(ctx, addr, relay.WithLogger(c.log))
+		if err != nil {
+			return nil, err // not a nil *RelayMediaChannel in a relayChannel
+		}
+		return ch, nil
+	}
 	if c != nil && c.wa != nil {
 		e.sendCallNode = func(ctx context.Context, node waBinary.Node) error {
 			return c.wa.DangerousInternals().SendNode(ctx, node)
@@ -768,7 +780,10 @@ func (e *engine) reject(c *Call) error {
 }
 
 // hangup ends a call (either direction) and tears down its media.
-func (e *engine) hangup(c *Call) error {
+func (e *engine) hangup(c *Call) error { return e.terminate(c, "hangup") }
+
+// terminate ends a call from here, with reason for its OnEnd, and tells the peer.
+func (e *engine) terminate(c *Call, reason string) error {
 	m := e.lookup(c.id)
 	to, creator := c.peer, c.peer
 	if m != nil {
@@ -776,7 +791,7 @@ func (e *engine) hangup(c *Call) error {
 	}
 	term := signaling.BuildTerminate(&signaling.TerminateParams{CallID: c.id, To: to, CallCreator: creator})
 	term.Attrs["id"] = e.nextCallNodeID()
-	e.finishCall(c.id, "hangup")
+	e.finishCall(c.id, reason)
 	if err := e.transmitCallNode(context.Background(), term); err != nil {
 		return fmt.Errorf("send terminate: %w", err)
 	}
