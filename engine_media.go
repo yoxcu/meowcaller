@@ -1403,16 +1403,17 @@ func participantVideoFrame(media unprotectedParticipantMedia, orientation int, a
 }
 
 // takeVideoPLI reports whether this video packet should send a PLI to its sender: after
-// RTP loss, or when the application asked with Call.RequestPeerKeyframe. The request is
+// RTP loss, or when the application asked with Call.RequestPeerKeyframe or, for this
+// sender, Call.RequestParticipantKeyframe. The request is
 // cleared only when a PLI actually goes out, so one that meets the throttle stays pending
 // for the next packet instead of being lost.
 func takeVideoPLI(call *Call, recoveryNeeded bool, lastSent map[uint32]time.Time, mediaSSRC uint32, now time.Time) bool {
-	want := recoveryNeeded || (call != nil && call.peerKeyframeWanted.Load())
+	want := recoveryNeeded || (call != nil && call.keyframeWanted(mediaSSRC))
 	if !want || !shouldSendVideoPLI(lastSent, mediaSSRC, now) {
 		return false
 	}
 	if call != nil {
-		call.peerKeyframeWanted.Store(false)
+		call.keyframeRequested(mediaSSRC)
 	}
 	return true
 }
