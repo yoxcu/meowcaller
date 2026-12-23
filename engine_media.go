@@ -1002,7 +1002,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		// Demux H.264 (PT 97) to video and emit Annex-B access units on the marker bit.
 		// Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/call/callmanager_video.go#L86-L126
 		if kind == mediaPayloadVideo {
-			media, vunok := audioReceivers.UnprotectVideo(pkt)
+			media, vunok := audioReceivers.UnprotectVideo(pkt, e.multiParty(callID))
 			if !vunok {
 				if videoUnprotectFail++; videoUnprotectFail == 1 {
 					log.Warn().
@@ -1104,7 +1104,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			continue
 		}
 		if kind != mediaPayloadAudio {
-			carriedAudio(audioReceivers.UnprotectAuxiliary(pkt))
+			if e.multiParty(callID) {
+				carriedAudio(audioReceivers.UnprotectAuxiliary(pkt))
+			}
 			log.Debug().Uint8("payload_type", vh.PayloadType).Uint32("ssrc", vh.Ssrc).Msg("dropping unknown RTP payload")
 			e.c.diag.Emit("rtp", map[string]any{
 				"event": "unknown_payload", "pt": vh.PayloadType, "ssrc": vh.Ssrc,

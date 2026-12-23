@@ -452,14 +452,14 @@ func TestParticipantReceiveRegistryAppliesSharedRawEpochToAllRTPStreams(t *testi
 	videoPacket, videoSSRC := protectRawParticipantRTP(
 		t, rawKey, added, rtp.VideoSlotWord, rtp.RtpPayloadTypeH264, []byte{0x65, 0x01},
 	)
-	video, ok := registry.UnprotectVideo(videoPacket)
+	video, ok := registry.UnprotectVideo(videoPacket, true)
 	if !ok || video.DeviceJID != added || video.Header.Ssrc != videoSSRC || !bytes.Equal(video.Payload, []byte{0x65, 0x01}) {
 		t.Fatalf("added participant video = %+v authenticated %t", video, ok)
 	}
 	oldVideoPacket, _ := protectParticipantRTP(
 		t, callKey, self, added, rtp.VideoSlotWord, rtp.RtpPayloadTypeH264, []byte{0x65, 0x02},
 	)
-	if _, ok = registry.UnprotectVideo(oldVideoPacket); ok {
+	if _, ok = registry.UnprotectVideo(oldVideoPacket, true); ok {
 		t.Fatal("added participant video authenticated under the old call key")
 	}
 	appPacket, appSSRC := protectRawParticipantRTP(
@@ -567,7 +567,9 @@ func TestParticipantReceiveRegistryRekeysDirectFallbackToAnsweringDevice(t *test
 	}{
 		{
 			name: "video", slot: rtp.VideoSlotWord, payloadType: rtp.RtpPayloadTypeH264,
-			unprotect: registry.UnprotectVideo,
+			unprotect: func(packet []byte) (unprotectedParticipantMedia, bool) {
+				return registry.UnprotectVideo(packet, true)
+			},
 		},
 		{
 			name: "app-data", slot: rtp.AppDataSlotWord, payloadType: rtp.RtpPayloadTypeAppData,
@@ -638,7 +640,7 @@ func TestParticipantReceiveRegistryCarriesSRTCPEpochAcrossRosterChanges(t *testi
 	addedVideo, _ := protectRawParticipantRTP(
 		t, rawKey, added, rtp.VideoSlotWord, rtp.RtpPayloadTypeH264, []byte{0x65, 0x03},
 	)
-	if _, ok := registry.UnprotectVideo(addedVideo); !ok {
+	if _, ok := registry.UnprotectVideo(addedVideo, true); !ok {
 		t.Fatal("new participant video did not inherit the current raw epoch")
 	}
 	addedAppData, _ := protectRawParticipantRTP(
@@ -654,7 +656,7 @@ func TestParticipantReceiveRegistryCarriesSRTCPEpochAcrossRosterChanges(t *testi
 	if _, _, ok := registry.UnprotectSRTCP(addedVideoSSRC, packet); ok {
 		t.Fatal("departed participant SRTCP remained active")
 	}
-	if _, ok := registry.UnprotectVideo(addedVideo); ok {
+	if _, ok := registry.UnprotectVideo(addedVideo, true); ok {
 		t.Fatal("departed participant video remained active")
 	}
 	if _, ok := registry.UnprotectAppData(addedAppData); ok {

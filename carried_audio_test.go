@@ -3,7 +3,9 @@ package meowcaller
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/purpshell/meowcaller/relay"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/srtp"
+	"github.com/rs/zerolog"
 )
 
 // plainAudio is v's next audio packet as another packet carries it: RTP header and
@@ -67,9 +70,9 @@ func TestAudioCarriedByOtherPackets(t *testing.T) {
 	voice := newParticipantVoice(t, callKey, self, added, 1000)
 	slice := []byte{0x41, 1, 2, 3}
 
-	// Without a roster this is a 1:1 call: its payload stays as it was.
+	// In a 1:1 call the payload stays as it was.
 	one := newParticipantVoice(t, callKey, self, peer, 440).plainAudio(t, 7, ssrcOf(peer))
-	media, ok := registry.UnprotectVideo(carrier(t, keysOf(peer), peer, rtp.VideoSlotWord, rtp.RtpPayloadTypeH264, 1, slice, one))
+	media, ok := registry.UnprotectVideo(carrier(t, keysOf(peer), peer, rtp.VideoSlotWord, rtp.RtpPayloadTypeH264, 1, slice, one), false)
 	if !ok || media.Audio != nil || !bytes.Equal(media.Payload, append(slices.Clone(slice), one...)) {
 		t.Fatalf("1:1 video with audio: ok %t, audio %v, %d payload bytes", ok, media.Audio != nil, len(media.Payload))
 	}
@@ -79,7 +82,7 @@ func TestAudioCarriedByOtherPackets(t *testing.T) {
 	}
 	video := func(seq uint16, audio []byte) unprotectedParticipantMedia {
 		t.Helper()
-		got, ok := registry.UnprotectVideo(carrier(t, keysOf(added), added, rtp.VideoSlotWord, rtp.RtpPayloadTypeH264, seq, slice, audio))
+		got, ok := registry.UnprotectVideo(carrier(t, keysOf(added), added, rtp.VideoSlotWord, rtp.RtpPayloadTypeH264, seq, slice, audio), true)
 		if !ok || !bytes.Equal(got.Payload, slice) {
 			t.Fatalf("video packet %d: ok %t, payload %x, want %x", seq, ok, got.Payload, slice)
 		}
@@ -182,6 +185,52 @@ func TestGroupCallReadsCarriedAudio(t *testing.T) {
 		if plain, _, ok := member.UnprotectSRTCP(from, p); ok && rtp.RtcpRequestsKeyframe(plain, picture.SSRC) {
 			return
 		}
+	}
+}
+
+// A 1:1 call whose roster names only the peer, with a PID, is still a 1:1 call: the audio in
+// its video and FEC packets is not read, its picture stays as it came, and one line says so.
+func TestPeerOnlyCallLeavesCarriedAudio(t *testing.T) {
+	mt := newMoveTest(t)
+	var told atomic.Int32
+	mt.eng.c.log = zerolog.New(io.Discard).Hook(zerolog.HookFunc(func(_ *zerolog.Event, _ zerolog.Level, msg string) {
+		if msg == "a video packet of a 1:1 call carries audio, which is not read there" {
+			told.Add(1)
+		}
+	}))
+	heard, seen := make(chan ParticipantAudioFrame, 8), make(chan ParticipantVideoFrame, 8)
+	mt.call.OnParticipantAudio(func(f ParticipantAudioFrame) { heard <- f })
+	mt.call.OnParticipantVideoFrame(func(f ParticipantVideoFrame) { seen <- f })
+	mt.eng.calls["CID"].peerOnly = true // as a dialled 1:1 call's first roster leaves it
+	relayed := mt.start()
+	mt.roster(2, true, "")
+
+	id := rtp.FormatE2ESrtpParticipantID(mt.member.String())
+	keys, err := srtp.DeriveE2eKeysFromRaw(iota32(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssrc, _ := rtp.DeriveWasmParticipantSsrc("CID", id, 0)
+	voice := newParticipantVoice(t, iota32(), mt.self, mt.member, 440)
+	idr := []byte{0x65, 1, 2, 3}
+	relayed.toUs <- carrier(t, keys, mt.member, 3, 103, 1, idr, voice.plainAudio(t, 1, ssrc))
+	for seq := uint16(1); seq <= 2; seq++ {
+		audio := voice.plainAudio(t, seq+1, ssrc)
+		relayed.toUs <- carrier(t, keys, mt.member, rtp.VideoSlotWord, rtp.RtpPayloadTypeH264, seq, idr, audio)
+		select {
+		case f := <-seen:
+			if want := slices.Concat([]byte{0, 0, 0, 1}, idr, audio); !bytes.Equal(f.AccessUnit, want) || !f.HasPID {
+				t.Fatalf("picture %x (PID %t), want %x", f.AccessUnit, f.HasPID, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no picture")
+		}
+	}
+	if len(heard) != 0 {
+		t.Error("audio inside a 1:1 call's video or FEC packets was read")
+	}
+	if n := told.Load(); n != 1 {
+		t.Errorf("%d lines about it, want 1", n)
 	}
 }
 

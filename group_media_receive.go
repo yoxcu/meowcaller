@@ -787,7 +787,10 @@ func (r *participantReceiveRegistry) RekeyFallback(peerLID string) error {
 	return nil
 }
 
-func (r *participantReceiveRegistry) UnprotectVideo(packet []byte) (unprotectedParticipantMedia, bool) {
+// UnprotectVideo decrypts a packet of a participant's camera. Audio it carries is split off
+// and decoded only if multiParty (engineCall.multiParty): a 1:1 call's payload stays as it
+// always was, whatever its rosters name, and the first such packet is logged.
+func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bool) (unprotectedParticipantMedia, bool) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/cbe1446dabb5842362b1a4362d4100ec15d8254f/datasheets/group-media-key-epoch.md#L104-L136
 	header, ok := rtp.ParseRtpHeader(packet)
 	if !ok {
@@ -806,14 +809,21 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte) (unprotectedP
 	if !ok {
 		return unprotectedParticipantMedia{}, false
 	}
-	payload, audio := r.takeCarriedAudio(receiver, packet, payload)
+	var audio *decodedParticipantAudio
+	if rest, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil && !multiParty {
+		r.carriedUnread.Do(func() {
+			r.log.Warn().Msg("a video packet of a 1:1 call carries audio, which is not read there")
+		})
+	} else if carried != nil {
+		payload, audio = rest, receiver.decodeCarried(carried)
+	}
 	media := receiver.unprotectedMedia(authenticatedHeader, payload)
 	media.Audio = audio
 	return media, true
 }
 
 // UnprotectAuxiliary returns the audio carried by a packet of a participant's stream that
-// is read for nothing else, such as video FEC.
+// is read for nothing else, such as video FEC. Not for a 1:1 call, as UnprotectVideo.
 func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) *decodedParticipantAudio {
 	header, ok := rtp.ParseRtpHeader(packet)
 	if !ok {
@@ -822,7 +832,7 @@ func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) *decodedP
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	receiver := r.bySRTCPSSRC[header.Ssrc]
-	if receiver == nil || !receiver.hasPID {
+	if receiver == nil {
 		return nil
 	}
 	receiver.mu.Lock()
@@ -839,36 +849,25 @@ func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) *decodedP
 		receiver.auxiliaryROC = make(map[uint32]*srtp.RecvRocTracker)
 	}
 	receiver.auxiliaryROC[header.Ssrc] = roc
-	_, audio := r.takeCarriedAudio(receiver, packet, payload)
-	return audio
+	if _, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil {
+		return receiver.decodeCarried(carried)
+	}
+	return nil
 }
 
-// takeCarriedAudio splits the audio packet off an authenticated packet of the receiver's
-// other streams and decodes it. Only for a group's participants: in a 1:1 call, where no
-// receiver has a PID, the payload stays as it always was and the first such packet is
-// logged. Another participant's audio is refused, a repeated packet is not decoded again.
-func (r *participantReceiveRegistry) takeCarriedAudio(
-	receiver *participantAudioReceiver, packet, payload []byte,
-) ([]byte, *decodedParticipantAudio) {
-	media, carried := rtp.SplitCarriedAudio(packet, payload)
-	if carried == nil {
-		return payload, nil
-	}
-	if !receiver.hasPID {
-		r.carriedUnread.Do(func() {
-			r.log.Warn().Msg("a video packet of a 1:1 call carries audio, which is not read there")
-		})
-		return payload, nil
-	}
+// decodeCarried decodes the audio packet carried by an authenticated packet of r's other
+// streams, nil if it is refused: another participant's, or one heard already. r.mu must be
+// held.
+func (r *participantAudioReceiver) decodeCarried(carried []byte) *decodedParticipantAudio {
 	header, ok := rtp.ParseRtpHeader(carried)
 	size, sized := rtp.RtpHeaderByteLength(carried)
-	if !ok || !sized || size >= len(carried) || header.Ssrc != receiver.ssrc ||
-		!rtp.IsWhatsappOpusRtpPayload(header.PayloadType) || !receiver.heard.take(header.SequenceNumber) ||
-		!receiver.pipe.acceptCarried(header.SequenceNumber) {
-		return media, nil
+	if !ok || !sized || size >= len(carried) || header.Ssrc != r.ssrc ||
+		!rtp.IsWhatsappOpusRtpPayload(header.PayloadType) || !r.heard.take(header.SequenceNumber) ||
+		!r.pipe.acceptCarried(header.SequenceNumber) {
+		return nil
 	}
-	audio := receiver.decodeAudio(header, carried[size:])
-	return media, &audio
+	audio := r.decodeAudio(header, carried[size:])
+	return &audio
 }
 
 func (r *participantReceiveRegistry) UnprotectAppData(packet []byte) (unprotectedParticipantMedia, bool) {

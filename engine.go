@@ -98,6 +98,14 @@ type engineCall struct {
 // offered as a group call, or a 1:1 call that got a second member. The caller holds e.mu.
 func (m *engineCall) multiParty() bool { return m.group && !m.peerOnly }
 
+// multiParty is engineCall.multiParty of the call, false once it is over. It takes e.mu.
+func (e *engine) multiParty(callID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.calls[callID]
+	return m != nil && m.multiParty()
+}
+
 // unansweredGroupInvite reports whether m is an incoming group call that Answer has
 // not accepted yet. The caller holds e.mu.
 func (m *engineCall) unansweredGroupInvite() bool {
