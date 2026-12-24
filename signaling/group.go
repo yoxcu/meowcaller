@@ -277,7 +277,8 @@ func buildGroupUsers(participants []GroupCallParticipant, creator types.JID, vid
 	return users, nil
 }
 
-// ParseGroupInviteSnapshot parses the group snapshot embedded in an active-call offer.
+// ParseGroupInviteSnapshot parses the roster embedded in an active-call offer; its relay is
+// ParseGroupRelay's.
 func ParseGroupInviteSnapshot(offer *waBinary.Node) (*GroupCallUpdate, bool, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/33854919e64bdd4b053054ac9764d8fc63027b57/datasheets/voip-group-invite-accept.md#L28-L40
 	if offer == nil || offer.Tag != "offer" {
@@ -324,12 +325,9 @@ func ParseInitialGroupCallAck(node *waBinary.Node) (*GroupCallUpdate, bool, erro
 	if err := parseGroupInfo(&groupInfo, update); err != nil {
 		return nil, true, err
 	}
-	if relay, ok := node.GetOptionalChildByTag("relay"); ok {
-		parsed, err := parseGroupRelay(&relay)
-		if err != nil {
-			return nil, true, err
-		}
-		update.Relay = parsed
+	var err error
+	if update.Relay, err = ParseGroupRelay(node); err != nil {
+		return nil, true, err
 	}
 	return update, true, nil
 }
@@ -355,12 +353,9 @@ func ParseGroupUpdate(node *waBinary.Node) (*GroupCallUpdate, error) {
 	if avUpgrade, ok := node.GetOptionalChildByTag("av_upgrade"); ok {
 		update.AVUpgradable = avUpgrade.AttrGetter().OptionalString("av-upgradable") == "1"
 	}
-	if relay, ok := node.GetOptionalChildByTag("relay"); ok {
-		parsed, err := parseGroupRelay(&relay)
-		if err != nil {
-			return nil, err
-		}
-		update.Relay = parsed
+	var err error
+	if update.Relay, err = ParseGroupRelay(node); err != nil {
+		return nil, err
 	}
 	return update, nil
 }
@@ -440,8 +435,16 @@ func parseGroupDevice(node *waBinary.Node) (GroupCallDevice, error) {
 	return device, nil
 }
 
-func parseGroupRelay(node *waBinary.Node) (*GroupCallRelay, error) {
+// ParseGroupRelay parses the relay a group call's offer, ACK or group_update carries; nil
+// if it has none. ParseGroupInviteSnapshot leaves the offer's to its caller, for whom a
+// relay it cannot read is no reason to drop the offer.
+func ParseGroupRelay(parent *waBinary.Node) (*GroupCallRelay, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/68f039c1d44407788d543f2a510afd550c25591c/datasheets/voip-group-update-ingest.md#L20-L78
+	child, ok := parent.GetOptionalChildByTag("relay")
+	if !ok {
+		return nil, nil
+	}
+	node := &child
 	attrs := node.AttrGetter()
 	relay := &GroupCallRelay{
 		UUID: attrs.String("uuid"), ParticipantUUID: attrs.String("participant_uuid"),
@@ -516,6 +519,8 @@ type GroupEncRekeyParams struct {
 	TransactionID uint32
 	RequestID     string
 	DeviceKey     OfferDeviceKey
+	// DeviceIdentity is our signed device identity, which a "pkmsg" needs; nil: none.
+	DeviceIdentity []byte
 }
 
 // BuildGroupEncRekey builds one keygen-v2 group epoch stanza.
@@ -541,6 +546,10 @@ func BuildGroupEncRekey(params GroupEncRekeyParams) (waBinary.Node, error) {
 			{Tag: "encopt", Attrs: waBinary.Attrs{"keygen": "2"}},
 			{Tag: "enc", Attrs: waBinary.Attrs{"v": "2", "type": params.DeviceKey.EncType, "count": "0"}, Content: bytes.Clone(params.DeviceKey.Ciphertext)},
 		},
+	}
+	if len(params.DeviceIdentity) > 0 {
+		action.Content = append(action.Content.([]waBinary.Node),
+			waBinary.Node{Tag: "device-identity", Content: bytes.Clone(params.DeviceIdentity)})
 	}
 	return callWrap(params.To, &params.RequestID, action), nil
 }
