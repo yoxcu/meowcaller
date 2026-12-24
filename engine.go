@@ -296,6 +296,19 @@ func (e *engine) sendVideoFrame(callID string, au []byte, duration time.Duration
 	return nil
 }
 
+// mediaResumed asks for the key frame our video needs after a pause that lost frames.
+func (e *engine) mediaResumed(call *Call) {
+	e.mu.Lock()
+	var vs *videoSender
+	if m := e.calls[call.id]; m != nil {
+		vs = m.videoTx
+	}
+	e.mu.Unlock()
+	if vs.waitsForKeyframe() {
+		call.requestVideoKeyframe()
+	}
+}
+
 func (e *engine) transitionVideo(callID string, transition int) error {
 	e.mu.Lock()
 	m := e.calls[callID]

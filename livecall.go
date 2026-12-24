@@ -55,6 +55,7 @@ type Call struct {
 	// participantKeyframes is the same for RequestParticipantKeyframe, by video SSRC.
 	participantKeyframesMu sync.Mutex
 	participantKeyframes   map[uint32]bool
+	mediaPaused            atomic.Bool // SetMediaPaused
 }
 
 // GroupCallState is a sanitized group-call roster. Transaction zero may contain
@@ -701,6 +702,27 @@ func (c *Call) onReactionFn() func(CallReaction) {
 	defer c.mu.Unlock()
 	return c.onReaction
 }
+
+// SetMediaPaused stops (true) and starts again (false) all media we send, audio packets
+// and video frames, as an outage of our network would for the peer. The rest of the call
+// goes on: the relay's keepalive and consent replies, SRTCP, and everything received.
+//
+// Audio packets are still made and numbered at their pace, then lost before the relay: the
+// peer finds the gap in sequence numbers and timestamps that a real outage leaves, our RTP
+// clock and SRTP packet index are right at the resume, and the AudioSource is read all the
+// time, so nothing old is sent then. Video frames are dropped before they are numbered, as
+// while our camera is off, and video resumes at a key frame (OnVideoKeyframeRequest).
+//
+// It may be called at any time, also before the media starts, and never blocks on the
+// network; the same value again does nothing.
+func (c *Call) SetMediaPaused(paused bool) {
+	if c.mediaPaused.CompareAndSwap(!paused, paused) && !paused {
+		c.eng.mediaResumed(c)
+	}
+}
+
+// losesMedia reports whether our media is lost before the relay now (SetMediaPaused).
+func (c *Call) losesMedia() bool { return c != nil && c.mediaPaused.Load() }
 
 // RequestPeerKeyframe asks the peer for an IDR: the next inbound video packet sends a
 // PLI to its sender, throttled like the PLIs after RTP loss (one per 300 ms per SSRC). It
