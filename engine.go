@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -41,6 +42,11 @@ type engine struct {
 	rawCallHookErr  error
 	// connectRelay opens a relay media channel; tests have relays of their own.
 	connectRelay func(context.Context, *net.UDPAddr) (relayChannel, error)
+	// encryptCallKey encrypts a call key for one device (encryptCallKeyForDevice); tests
+	// have no Signal sessions.
+	encryptCallKey func(ctx context.Context, device types.JID, key []byte) (ciphertext []byte, encType string, needIdentity bool, err error)
+	// groupExitStanzas is Client.SetGroupExitStanzas.
+	groupExitStanzas atomic.Bool
 }
 
 // engineCall is the engine's per-call state: the public Call handle plus the inputs
@@ -109,6 +115,9 @@ func newEngine(c *Client) *engine {
 			return nil, err // not a nil *RelayMediaChannel in a relayChannel
 		}
 		return ch, nil
+	}
+	e.encryptCallKey = func(ctx context.Context, device types.JID, key []byte) ([]byte, string, bool, error) {
+		return encryptCallKeyForDevice(ctx, c.wa, device, key)
 	}
 	if c != nil && c.wa != nil {
 		e.sendCallNode = func(ctx context.Context, node waBinary.Node) error {
@@ -484,9 +493,8 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	// session; the server drops the offer (no ack) otherwise.
 	var deviceIdentity []byte
 	if needIdentity {
-		deviceIdentity, err = proto.Marshal(cli.Store.Account)
-		if err != nil {
-			return nil, fmt.Errorf("marshal device identity: %w", err)
+		if deviceIdentity, err = signedDeviceIdentity(cli); err != nil {
+			return nil, err
 		}
 	}
 
@@ -550,6 +558,17 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 // preparation step, independent of the later Answer/Reject), and fires the
 // OnIncomingCall listener. Only the <accept> is deferred to Answer.
 func (e *engine) onOffer(ev *events.CallOffer) {
+	// A "call ended" notification arrives offer-shaped, carrying is_call_ended/
+	// terminate_reason (e.g. accepted_elsewhere). It is not a live call: engaging it
+	// (preaccept/accept) just earns an "accept error 500". It comes before the roster is
+	// read, which need not be complete in it.
+	oag := ev.Data.AttrGetter()
+	if reason := oag.OptionalString("terminate_reason"); reason != "" || oag.OptionalString("is_call_ended") == "1" {
+		e.c.log.Warn().Str("call_id", ev.CallID).Msg("ignoring already-ended offer; not a live call")
+		e.endGroupInviteRing(ev.CallID, reason)
+		return
+	}
+
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/33854919e64bdd4b053054ac9764d8fc63027b57/datasheets/voip-group-invite-accept.md#L28-L40
 	groupSnapshot, isGroup, groupErr := signaling.ParseGroupInviteSnapshot(ev.Data)
 	if groupErr != nil {
@@ -558,15 +577,6 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 	}
 	if isGroup {
 		e.onGroupOffer(ev, groupCallUpdateFromSignaling(*groupSnapshot))
-		return
-	}
-
-	// A "call ended" notification arrives offer-shaped, carrying is_call_ended/
-	// terminate_reason (e.g. accepted_elsewhere). It is not a live call — engaging it
-	// (preaccept/accept) just earns an "accept error 500". Ignore it.
-	oag := ev.Data.AttrGetter()
-	if oag.OptionalString("is_call_ended") == "1" || oag.OptionalString("terminate_reason") != "" {
-		e.c.log.Warn().Str("call_id", ev.CallID).Msg("ignoring already-ended offer; not a live call")
 		return
 	}
 
@@ -636,52 +646,6 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 	}
 }
 
-func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate) {
-	// Source of truth: https://github.com/purpshell/meowcaller/blob/33854919e64bdd4b053054ac9764d8fc63027b57/datasheets/voip-group-invite-accept.md#L28-L40
-	peer := ev.CallCreator
-	if peer.IsEmpty() {
-		peer = ev.From
-	}
-	call := &Call{eng: e, id: ev.CallID, peer: peer, phase: CallPhaseRinging}
-	isVideo := signaling.OfferHasVideo(ev.Data)
-	e.mu.Lock()
-	m := e.entry(ev.CallID)
-	m.call = call
-	m.selfLID = e.c.wa.Store.GetLID().String()
-	m.peerLID = peer.String()
-	m.creator = ev.CallCreator
-	if m.creator.IsEmpty() {
-		m.creator = peer
-	}
-	m.from = types.NewJID(ev.CallID, "call")
-	m.direction = CallDirectionIncoming
-	m.group = true
-	m.localVideo = isVideo
-	m.remoteVideo = isVideo
-	creator := m.creator
-	e.mu.Unlock()
-	e.applyGroupUpdate(update)
-
-	preaccept, err := signaling.BuildActiveGroupPreaccept(
-		ev.CallID,
-		creator,
-		e.nextCallNodeID(),
-		isVideo,
-	)
-	if err != nil {
-		e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Msg("build group preaccept failed")
-		return
-	}
-	if err = e.transmitCallNode(context.Background(), preaccept); err != nil {
-		e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Msg("send group preaccept failed")
-		return
-	}
-	e.c.log.Info().Str("call_id", ev.CallID).Bool("video", isVideo).Msg("active group invite preaccepted")
-	if fn := e.c.incomingCallHandler(); fn != nil {
-		fn(call)
-	}
-}
-
 // sendPreaccept sends the <preaccept> for an inbound call — a preparation step done
 // eagerly when the offer arrives (see onOffer), independent of the later Answer/Reject
 // decision. Video calls also advertise the H.264 decoder before the final accept.
@@ -710,33 +674,11 @@ func (e *engine) answer(c *Call) error {
 	if m == nil {
 		return fmt.Errorf("meowcaller: unknown call %s", c.id)
 	}
-	if m.group {
-		// Source of truth: https://github.com/purpshell/meowcaller/blob/676ebee3eca513b5348fab36cae5c560cc791238/datasheets/voip-group-invite-accept.md#L26-L45
-		accept, err := signaling.BuildActiveGroupAccept(c.id, m.creator, e.nextCallNodeID())
-		if err != nil {
-			return err
-		}
-		e.mu.Lock()
-		m.accepted = true
-		e.mu.Unlock()
-		if err = e.transmitCallNode(context.Background(), accept); err != nil {
-			return fmt.Errorf("meowcaller: send group accept: %w", err)
-		}
-		e.mu.Lock()
-		m.answered = true
-		pending := m.pendingRekey
-		m.pendingRekey = nil
-		if pending != nil {
-			m.groupRekeyTxID = pending.TransactionID
-		}
-		e.mu.Unlock()
-		c.setPhase(CallPhaseConnecting)
-		if pending != nil {
-			// The call asked for a new epoch while it rang; we are a member now.
-			e.fanOutGroupRekey(*pending)
-		}
-		e.maybeStartMedia(c.id)
-		return nil
+	e.mu.Lock()
+	group := m.group
+	e.mu.Unlock()
+	if group {
+		return e.answerGroup(c, m)
 	}
 	e.mu.Lock()
 	m.acceptPending = true
@@ -785,7 +727,12 @@ func (e *engine) reject(c *Call) error {
 	}
 	rej := signaling.BuildReject(c.id, to, creator)
 	rej.Attrs["id"] = e.nextCallNodeID()
-	e.finishCall(c.id, "rejected")
+	if ended := e.finishCall(c.id, "rejected"); c.groupInvite {
+		if !e.tellsGroupExit(c, ended) {
+			return nil
+		}
+		rej.GetChildren()[0].Attrs["count"] = "0"
+	}
 	if err := e.transmitCallNode(context.Background(), rej); err != nil {
 		return fmt.Errorf("send reject: %w", err)
 	}
@@ -795,7 +742,8 @@ func (e *engine) reject(c *Call) error {
 // hangup ends a call (either direction) and tears down its media.
 func (e *engine) hangup(c *Call) error { return e.terminate(c, "hangup") }
 
-// terminate ends a call from here, with reason for its OnEnd, and tells the peer.
+// terminate ends a call from here, with reason for its OnEnd, and tells the peer (for a
+// group call that others started: tellsGroupExit).
 func (e *engine) terminate(c *Call, reason string) error {
 	m := e.lookup(c.id)
 	to, creator := c.peer, c.peer
@@ -804,7 +752,9 @@ func (e *engine) terminate(c *Call, reason string) error {
 	}
 	term := signaling.BuildTerminate(&signaling.TerminateParams{CallID: c.id, To: to, CallCreator: creator})
 	term.Attrs["id"] = e.nextCallNodeID()
-	e.finishCall(c.id, reason)
+	if ended := e.finishCall(c.id, reason); c.groupInvite && !e.tellsGroupExit(c, ended) {
+		return nil
+	}
 	if err := e.transmitCallNode(context.Background(), term); err != nil {
 		return fmt.Errorf("send terminate: %w", err)
 	}
@@ -828,6 +778,10 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
 		return
 	}
 	m.relay = rd
+	if m.group {
+		e.c.log.Debug().Str("call_id", callID).Str("stanza", data.Tag).
+			Msg("a relay without a roster: not used by a group call")
+	}
 	if !rd.peerJID.IsEmpty() {
 		peerLID = rd.peerJID.String()
 		if peerLID != m.peerLID {
@@ -1029,10 +983,10 @@ func (e *engine) onReject(ev *events.CallReject) {
 		return
 	}
 	e.mu.Lock()
-	// A member's decline leaves a group call we are in, ours or answered, running. An
-	// incoming one that still rings ends as a 1:1 call does: the decline is likely our
-	// own other device's. So does a 1:1 call whose rosters named only the peer.
-	member := m.group && !m.peerOnly && !m.unansweredGroupInvite()
+	// A member's decline leaves a group call running, one that still rings here too: that
+	// ends only when our own account declined on another device. A 1:1 call whose rosters
+	// named only the peer ends as one.
+	member := m.group && !m.peerOnly && !(m.unansweredGroupInvite() && e.c.ownOtherDevice(ev.From))
 	e.mu.Unlock()
 	if member {
 		e.c.log.Info().
@@ -1086,12 +1040,24 @@ func (e *engine) applyVoipSettingsCodec(m *engineCall, node *waBinary.Node, call
 
 // onCallAck handles an <ack class="call"> node. For an outbound offer the relay
 // allocation arrives here (whatsmeow otherwise drops the ack), which is what lets the
-// caller bring up media. An error ack tears the call down.
+// caller bring up media. An error ack for the offer tears the call down, as does one for
+// the accept of a 1:1 call; a group call whose accept was refused has groupMediaLimit for
+// that. A refusal of any other stanza of ours leaves the call as it is.
 func (e *engine) onCallAck(ack *waBinary.Node) {
 	if errCode := ack.AttrGetter().String("error"); errCode != "" {
 		callID := ""
 		if en := findChild(ack, "error"); en != nil {
 			callID = en.AttrGetter().String("call-id")
+		}
+		refused := ack.AttrGetter().OptionalString("type")
+		e.mu.Lock()
+		m := e.calls[callID]
+		group := m != nil && m.group
+		e.mu.Unlock()
+		if refused != "" && refused != "offer" && (refused != "accept" || group) {
+			e.c.log.Warn().Str("call_id", callID).Str("error_code", errCode).Str("type", refused).
+				Msg("the server refused a stanza of the call; the call goes on")
+			return
 		}
 		e.c.log.Warn().Str("call_id", callID).Str("error_code", errCode).Msg("call rejected by server")
 		e.finishCall(callID, "server:"+errCode)
@@ -1104,7 +1070,7 @@ func (e *engine) onCallAck(ack *waBinary.Node) {
 	}
 	if isGroup {
 		// Source of truth: https://github.com/purpshell/meowcaller/blob/7cb6045001dafd2514f53e85cd8c3e419c13adbe/datasheets/voip-initial-group-call.md#L27-L33
-		e.applyGroupUpdate(groupCallUpdateFromSignaling(*groupUpdate))
+		e.takeGroupRoster(groupCallUpdateFromSignaling(*groupUpdate), "ack")
 		return
 	}
 	r := findRelay(ack)
@@ -1359,9 +1325,10 @@ func (e *engine) endLocally(callID, reason string) bool {
 	return true
 }
 
-func (e *engine) finishCall(callID, reason string) {
+// finishCall drops the call and reports its end; ended is false if there was none.
+func (e *engine) finishCall(callID, reason string) (ended bool) {
 	if callID == "" {
-		return
+		return false
 	}
 	e.mu.Lock()
 	m := e.calls[callID]
@@ -1392,8 +1359,9 @@ func (e *engine) finishCall(callID, reason string) {
 	if waitingRoomCancel != nil {
 		waitingRoomCancel()
 	}
+	ended = m != nil
 	if call == nil || call.State() == CallPhaseEnded {
-		return
+		return ended
 	}
 	call.mu.Lock()
 	player := call.player
@@ -1413,6 +1381,7 @@ func (e *engine) finishCall(callID, reason string) {
 	if fn := call.onEndFn(); fn != nil {
 		fn(reason)
 	}
+	return ended
 }
 
 // installCallAckHook injects an "ack" entry into whatsmeow's unexported nodeHandlers map
@@ -1576,6 +1545,16 @@ func encryptCallKeyForDevice(ctx context.Context, cli *whatsmeow.Client, dev typ
 		return nil, "", false, errors.New("enc node has no ciphertext")
 	}
 	return ct, enc.AttrGetter().String("type"), needIdentity, nil
+}
+
+// signedDeviceIdentity is the content of the <device-identity> that a pkmsg needs, so that
+// its receiver can verify the new session.
+func signedDeviceIdentity(cli *whatsmeow.Client) ([]byte, error) {
+	identity, err := proto.Marshal(cli.Store.Account)
+	if err != nil {
+		return nil, fmt.Errorf("marshal device identity: %w", err)
+	}
+	return identity, nil
 }
 
 // decryptInboundCallKey pulls the <enc> from the offer node and decrypts the

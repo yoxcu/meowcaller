@@ -17,6 +17,9 @@ type Call struct {
 	eng  *engine
 	id   string
 	peer types.JID
+	// groupInvite: others started this group call and its offer reached us. How we leave
+	// or decline it is tellsGroupExit's.
+	groupInvite bool
 
 	mu                        sync.Mutex
 	phase                     CallPhase
@@ -38,6 +41,7 @@ type Call struct {
 	groupState                *GroupCallState
 	onGroupState              func(GroupCallState)
 	groupCallbackGeneration   uint64
+	groupSteps                []GroupStep
 	waitingRoomState          *WaitingRoomState
 	onWaitingRoomState        func(WaitingRoomState)
 	waitingRoomGeneration     uint64

@@ -18,6 +18,7 @@ type groupRelayAllocateState struct {
 	key           []byte
 	endpoint      relayAddress // where the group allocation went
 	transactionID uint32
+	provisional   bool     // of a relay the offer named (groupCallRelay)
 	pids          []uint32 // whose streams it asks for
 	hasGroup      bool
 	hbhFECSSRCs   [2]uint32
@@ -73,8 +74,8 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	}
 	// A member's PID can come without a new relay allocation; the relay forwards their
 	// streams only once we ask for them.
-	if s.hasGroup && relayUpdate.TransactionID <= s.transactionID && s.endpoint == endpoint.addresses[0] &&
-		slices.Equal(s.pids, participantPIDs) {
+	if s.hasGroup && relayUpdate.TransactionID <= s.transactionID && relayUpdate.provisional == s.provisional &&
+		s.endpoint == endpoint.addresses[0] && slices.Equal(s.pids, participantPIDs) {
 		return false, nil
 	}
 	if len(relayUpdate.Key) == 0 {
@@ -112,7 +113,7 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	s.packet = append(s.packet[:0], packet...)
 	s.key = append(s.key[:0], relayUpdate.Key...)
 	s.endpoint = endpoint.addresses[0]
-	s.transactionID = relayUpdate.TransactionID
+	s.transactionID, s.provisional = relayUpdate.TransactionID, relayUpdate.provisional
 	s.pids = slices.Clone(participantPIDs)
 	s.hasGroup = true
 	return true, nil
@@ -153,7 +154,10 @@ func (s *groupRelayAllocateState) SendBindingSuccess(
 	return response, true, nil
 }
 
-func groupRelayData(update groupCallUpdate, inbound bool) (*relayData, error) {
+// groupRelayData is the relay of a group call as the media loop takes it. A group call
+// never prefers an FNA relay, whoever started it: that is for the uplink of a 1:1 call's
+// caller, and the calls we start work without.
+func groupRelayData(update groupCallUpdate) (*relayData, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/a9e4195fb846a730f30ce98c26a7d1c03993fdb2/datasheets/group-media-relay-refresh.md#L64-L92
 	if update.Relay == nil {
 		return nil, fmt.Errorf("meowcaller: group call has no authoritative relay")
@@ -174,7 +178,7 @@ func groupRelayData(update groupCallUpdate, inbound bool) (*relayData, error) {
 			addresses: []relayAddress{{ipv4: endpoint.IPv4, port: endpoint.Port}},
 		})
 	}
-	if getMediaRelayEndpoint(rd, inbound) == nil {
+	if getMediaRelayEndpoint(rd, false) == nil {
 		return nil, fmt.Errorf("meowcaller: group relay has no usable endpoint")
 	}
 	return rd, nil
@@ -226,17 +230,17 @@ func (r *groupCallRelay) token(id uint32) ([]byte, error) {
 
 // moveTarget is the endpoint a group call's media has to move to: the one a new call would
 // pick, once the allocation no longer lists the address current is connected to. nil: stay.
-func (r *groupCallRelay) moveTarget(current *relayEndpoint, inbound bool) (*relayEndpoint, error) {
+func (r *groupCallRelay) moveTarget(current *relayEndpoint) (*relayEndpoint, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/commit/17143176fe4aee1b6af2231ce7c2c1ac35076132 (groupRelayMigrationTarget)
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5d8f97fe2d73f96d2e042769b432be56b6dc747b/wacore/src/voip/engine.rs#L1883-L1948
 	if _, at := r.listed(current); at {
 		return nil, nil
 	}
-	rd, err := groupRelayData(groupCallUpdate{Relay: r}, inbound)
+	rd, err := groupRelayData(groupCallUpdate{Relay: r})
 	if err != nil {
 		return nil, err
 	}
-	target := getMediaRelayEndpoint(rd, inbound)
+	target := getMediaRelayEndpoint(rd, false)
 	// Without its credentials the relay would refuse us: do not leave the current one for it.
 	if len(r.Key) == 0 {
 		return nil, fmt.Errorf("meowcaller: group relay has no key")
@@ -267,7 +271,6 @@ func (e *engine) refreshGroupRelay(
 	ctx context.Context,
 	callID string,
 	link *relayLink,
-	inbound bool,
 	allocate allocateGroupRelay,
 ) (sent, moved bool, err error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/commit/17143176fe4aee1b6af2231ce7c2c1ac35076132 (migrateGroupRelay)
@@ -282,7 +285,7 @@ func (e *engine) refreshGroupRelay(
 		}
 		var next *relayEndpoint
 		if follow {
-			if next, err = roster.Relay.moveTarget(link.Endpoint(), inbound); err != nil {
+			if next, err = roster.Relay.moveTarget(link.Endpoint()); err != nil {
 				return sent, moved, err
 			}
 		}

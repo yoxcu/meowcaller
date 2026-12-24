@@ -54,6 +54,9 @@ type groupCallRelay struct {
 	Tokens             [][]byte
 	AuthTokens         [][]byte
 	Endpoints          []groupCallRelayEndpoint
+	// provisional: from the offer of a call that others started. The first relay an ack or
+	// a group_update brings replaces it, whatever their transactions.
+	provisional bool
 }
 
 type groupCallRelayEndpoint struct {

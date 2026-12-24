@@ -77,7 +77,7 @@ func (e *engine) maybeStartMedia(callID string) {
 	}
 	rd := m.relay
 	if m.group {
-		groupRelay, err := groupRelayData(*m.groupUpdate, m.direction == CallDirectionIncoming)
+		groupRelay, err := groupRelayData(*m.groupUpdate)
 		if err != nil {
 			e.mu.Unlock()
 			e.c.log.Debug().Err(err).Str("call_id", callID).Msg("group media is waiting for an authoritative relay")
@@ -100,22 +100,28 @@ func (e *engine) maybeStartMedia(callID string) {
 		callKey = append([]byte(nil), m.callKey...)
 	}
 	selfLID, peerLID := m.selfLID, m.peerLID
-	inbound := m.direction == CallDirectionIncoming
+	// The caller of a 1:1 call sends to the relay marked FNA.
+	callersRelay := m.direction == CallDirectionIncoming && (!m.group || m.peerOnly)
+	group := m.group
 	e.mu.Unlock()
 
 	if call != nil {
 		call.setPhase(CallPhaseConnecting)
 	}
 	e.c.log.Info().Str("call_id", callID).Msg("starting media")
+	if group {
+		e.noteGroupStep(call, GroupStep{Kind: GroupStepMedia})
+	}
 	go func() {
 		defer clear(callKey)
 		defer cancel() // what the loop started ends with it, also when the call goes on
-		err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound)
+		err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, callersRelay)
 		if err != nil {
 			e.c.log.Warn().Err(err).Str("call_id", callID).Msg("media ended")
 		}
-		// Any other loss of the media is left to whoever placed the call, as before.
-		if errors.Is(err, errGroupRelayLost) && call != nil && e.lookup(callID) == m {
+		// Any other loss of the media is left to whoever placed the call, as before; in a
+		// group call that others started nothing else would end it soon.
+		if call != nil && (errors.Is(err, errGroupRelayLost) || err != nil && call.groupInvite) && e.lookup(callID) == m {
 			if err = e.terminate(call, "media_lost"); err != nil {
 				e.c.log.Warn().Err(err).Str("call_id", callID).Msg("telling the group that we left failed")
 			}
@@ -126,7 +132,7 @@ func (e *engine) maybeStartMedia(callID string) {
 // dialRelay opens the relay DataChannel to ep.
 func (e *engine) dialRelay(ctx context.Context, ep *relayEndpoint) (relayChannel, error) {
 	addr := &net.UDPAddr{IP: net.ParseIP(ep.addresses[0].ipv4), Port: int(ep.addresses[0].port)}
-	e.c.log.Info().Str("relay_name", ep.relayName).Str("addr", addr.String()).Msg("connecting media transport to relay")
+	e.c.log.Info().Str("relay_name", ep.relayName).Str("addr", addr.String()).Bool("fna", ep.isFNA).Msg("connecting media transport to relay")
 	e.c.diag.Emit("relay", map[string]any{
 		"event": "endpoint", "relay_name": ep.relayName,
 		"ipv4": ep.addresses[0].ipv4, "port": ep.addresses[0].port, "token_id": ep.tokenID,
@@ -145,9 +151,9 @@ func (e *engine) dialRelay(ctx context.Context, ep *relayEndpoint) (relayChannel
 // the channel as a link and the allocate bytes (re-sent by the keepalive).
 //
 // NOT VALIDATED: live-relay only.
-func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound bool) (*relayLink, []byte, error) {
+func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, callersRelay bool) (*relayLink, []byte, error) {
 	log := e.c.log
-	ep := getMediaRelayEndpoint(rd, inbound)
+	ep := getMediaRelayEndpoint(rd, callersRelay)
 	if ep == nil || len(ep.addresses) == 0 {
 		return nil, nil, fmt.Errorf("relay has no usable endpoint")
 	}
@@ -214,7 +220,7 @@ func (e *engine) sendConsentPing(send func([]byte) (int, error)) error {
 // out with the allocate at t+0, BEFORE any RTP; no STUN binding-requests are ever sent.
 //
 // NOT VALIDATED: live-relay only.
-func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKey []byte, selfLID, peerLID string, rd *relayData, inbound bool) error {
+func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKey []byte, selfLID, peerLID string, rd *relayData, callersRelay bool) error {
 	log := e.c.log
 	selfParticipantID := rtp.FormatE2ESrtpParticipantID(selfLID)
 	ssrc, err := rtp.DeriveWasmParticipantSsrc(callID, selfParticipantID, 0, log)
@@ -245,7 +251,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	ch, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, inbound)
+	ch, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, callersRelay)
 	if err != nil {
 		return err
 	}
@@ -667,7 +673,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			return fmt.Errorf("meowcaller: group media started without an authoritative relay snapshot")
 		}
 		// The relay can have moved while we were still dialling the first one.
-		if _, _, err = e.refreshGroupRelay(ctx, callID, ch, inbound, allocateGroup); err != nil {
+		if _, _, err = e.refreshGroupRelay(ctx, callID, ch, allocateGroup); err != nil {
 			return fmt.Errorf("send initial group relay allocation: %w", err)
 		}
 		audioReception.Retain(audioReceivers.ActiveAudioSSRCs())
@@ -704,7 +710,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			e.mu.Unlock()
 			if groupMode.Load() {
-				sent, moved, err := e.refreshGroupRelay(ctx, callID, ch, inbound, allocateGroup)
+				sent, moved, err := e.refreshGroupRelay(ctx, callID, ch, allocateGroup)
 				if err != nil {
 					log.Warn().Err(err).Str("call_id", callID).Msg("failed to refresh group relay allocation")
 				}

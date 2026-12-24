@@ -677,24 +677,34 @@ func TestRosterOfThePeerAloneKeepsReject(t *testing.T) {
 	}
 }
 
+// A decline ends a group call only while it rings here, and only when it is our own
+// account's on another device: a member's leaves it ringing.
 func TestGroupRejectEndsOnlyAnUnansweredIncomingCall(t *testing.T) {
+	own := types.NewADJID("300", 0, 7)
+	phone, member := types.NewADJID("300", 0, 0), types.NewADJID("200", 0, 3)
 	for _, tc := range []struct {
 		name     string
+		from     types.JID
 		answered bool
 		wantEnd  bool
 	}{
-		{"unanswered incoming", false, true},
-		{"answered incoming", true, false},
+		{"a member's, it rings", member, false, false},
+		{"our phone's, it rings", phone, false, true},
+		{"this device's, it rings", own, false, false},
+		{"the call's, it rings", types.NewJID("GROUP", "call"), false, false},
+		{"a member's, answered", member, true, false},
+		{"our phone's, answered", phone, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eng, call, _ := testGroupEngine("GROUP")
 			eng.calls["GROUP"].direction = CallDirectionIncoming
 			eng.calls["GROUP"].answered = tc.answered
+			eng.c.ownGroupJIDs = func() []types.JID { return []types.JID{types.NewADJID("15550000001", 0, 7), own} }
 			ended := false
 			call.OnEnd(func(string) { ended = true })
 
 			eng.onReject(&events.CallReject{BasicCallMeta: types.BasicCallMeta{
-				CallID: "GROUP", From: types.NewADJID("200", 0, 3),
+				CallID: "GROUP", From: tc.from,
 			}})
 			eng.mu.Lock()
 			_, exists := eng.calls["GROUP"]

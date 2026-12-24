@@ -275,7 +275,7 @@ func (mt *moveTest) terminates() {
 func (mt *moveTest) start() *fakeRelayChannel {
 	mt.Helper()
 	mt.roster(1, false, relayA)
-	if err := mt.eng.installGroupEpoch("CID", 1, iota32()); err != nil {
+	if err := mt.eng.installGroupEpoch("CID", 1, iota32(), GroupKeyOurs); err != nil {
 		mt.Fatal(err)
 	}
 	a := mt.up(relayA)
@@ -464,7 +464,7 @@ func TestGroupCallRelayMovesAgain(t *testing.T) {
 	t.Run("during the first dial", func(t *testing.T) {
 		mt := newMoveTest(t)
 		mt.roster(1, false, relayA)
-		if err := mt.eng.installGroupEpoch("CID", 1, iota32()); err != nil {
+		if err := mt.eng.installGroupEpoch("CID", 1, iota32(), GroupKeyOurs); err != nil {
 			t.Fatal(err)
 		}
 		d := mt.dialed(relayA)
@@ -599,7 +599,7 @@ func TestDirectCallKeepsItsRelay(t *testing.T) {
 	mt.eng.mu.Lock()
 	m := mt.eng.calls["CID"]
 	m.group, m.callKey, m.from = false, iota32(), types.NewJID("CID", "call")
-	rd, err := groupRelayData(groupCallUpdate{Relay: testRelay(1, relayA)}, false)
+	rd, err := groupRelayData(groupCallUpdate{Relay: testRelay(1, relayA)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +613,7 @@ func TestDirectCallKeepsItsRelay(t *testing.T) {
 		t.Fatalf("the call starts with %x, %x, %x", allocate, ping, media)
 	}
 	mt.eng.mu.Lock()
-	m.relay, _ = groupRelayData(groupCallUpdate{Relay: testRelay(2, relayB)}, false)
+	m.relay, _ = groupRelayData(groupCallUpdate{Relay: testRelay(2, relayB)})
 	mt.eng.mu.Unlock()
 	for n := 0; n < 2; {
 		if p := a.next(t); relay.ClassifyRelayPacket(p) == relay.RelayPacketStun {

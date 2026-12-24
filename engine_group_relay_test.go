@@ -19,7 +19,7 @@ func TestGroupRelayDataSelectsCaptureAddressAndCredentials(t *testing.T) {
 			IPv4: "157.240.17.62", Port: 3478,
 		}},
 	}}
-	rd, err := groupRelayData(update, false)
+	rd, err := groupRelayData(update)
 	if err != nil {
 		t.Fatalf("groupRelayData: %v", err)
 	}
