@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/purpshell/meowcaller/signaling"
@@ -30,6 +31,10 @@ func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate) {
 	if e.lookup(ev.CallID) != nil {
 		e.c.log.Info().Str("call_id", ev.CallID).Msg("group offer for a live call: only its roster is taken")
 		e.takeGroupRoster(update, "offer")
+		return
+	}
+	if e.onlyInvited(update) {
+		e.c.log.Info().Str("call_id", ev.CallID).Msg("group offer that does not ring this account: ignored")
 		return
 	}
 
@@ -66,6 +71,17 @@ func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate) {
 	if fn := e.c.incomingCallHandler(); fn != nil {
 		fn(call)
 	}
+}
+
+// onlyInvited reports whether update lists our account as invited: the call runs and we may
+// join it, but nobody rings us. Such an offer comes when a client connects during the call
+// and again after the ring is over; whoever rings us makes our state "outgoing" [seen live].
+// It must leave no call behind, or the offer that does ring would only bring its roster.
+func (e *engine) onlyInvited(update groupCallUpdate) bool {
+	ours := groupSelfSet(e.c.groupSelfJIDs())
+	return slices.ContainsFunc(update.Participants, func(p groupCallParticipant) bool {
+		return p.State == "invited" && ours.has(p.JID, p.PN)
+	})
 }
 
 // endGroupInviteRing ends an incoming group call that still rings here, because an

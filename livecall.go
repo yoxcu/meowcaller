@@ -17,9 +17,8 @@ type Call struct {
 	eng  *engine
 	id   string
 	peer types.JID
-	// groupInvite: others started this group call and its offer reached us. Leaving it is
-	// told to WhatsApp once we accepted it (engine.terminate), declining it only with
-	// Client.SetGroupRejects.
+	// groupInvite: others started this group call and its offer reached us. Declining it is
+	// told to WhatsApp, and so is leaving it once we accepted it (engine.terminate).
 	groupInvite bool
 
 	mu                        sync.Mutex
@@ -296,7 +295,8 @@ func (c *Call) IsReceivingVideo() bool {
 // if the call is not in a ringing state.
 func (c *Call) Answer() error { return c.eng.answer(c) }
 
-// Reject declines an inbound call (a group call that others started: Client.SetGroupRejects).
+// Reject declines an inbound call, on every device of the account. A group call that others
+// started goes on for them.
 func (c *Call) Reject() error { return c.eng.reject(c) }
 
 // Hangup ends the call (either direction) and tears down media. A group call that others

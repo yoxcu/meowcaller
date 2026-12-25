@@ -274,12 +274,6 @@ func remoteGroupCallTargets(
 	return targets
 }
 
-// SetGroupRejects decides whether Reject of a group call that others started tells WhatsApp.
-// Off by default: whether a reject leaves the call running for the others is not proven, so
-// the call only stops ringing on this device. Hangup of such a call has no choice: a
-// terminate once Answer accepted it, nothing before.
-func (c *Client) SetGroupRejects(on bool) { c.eng.groupRejects.Store(on) }
-
 // OnIncomingCall registers the listener fired for each inbound call offer. The handler
 // receives a Call that has not been answered yet; call Answer or Reject on it. Only the
 // most recently registered listener is used.

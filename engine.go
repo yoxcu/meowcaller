@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -45,8 +44,6 @@ type engine struct {
 	// encryptCallKey encrypts a call key for one device (encryptCallKeyForDevice); tests
 	// have no Signal sessions.
 	encryptCallKey func(ctx context.Context, device types.JID, key []byte) (ciphertext []byte, encType string, needIdentity bool, err error)
-	// groupRejects is Client.SetGroupRejects.
-	groupRejects atomic.Bool
 }
 
 // engineCall is the engine's per-call state: the public Call handle plus the inputs
@@ -737,7 +734,7 @@ func (e *engine) reject(c *Call) error {
 	rej := signaling.BuildReject(c.id, to, creator)
 	rej.Attrs["id"] = e.nextCallNodeID()
 	if ended := e.finishCall(c.id, "rejected"); c.groupInvite {
-		if !e.tellsGroupExit(c, ended, e.groupRejects.Load()) {
+		if !e.tellsGroupExit(c, ended, true) {
 			return nil
 		}
 		rej.GetChildren()[0].Attrs["count"] = "0"
