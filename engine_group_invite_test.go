@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -692,7 +694,8 @@ func TestCallAckError(t *testing.T) {
 
 // Ringing a member of a call that others started again: one offer to their account with
 // their devices and only who is connected in its roster, without a key or a relay. Nobody
-// who is connected, unknown or us, and nobody before the call runs.
+// who is connected, unknown or us, nobody before the call runs, and nobody once they joined
+// or we left while their devices were looked up.
 func TestRingParticipant(t *testing.T) {
 	third, unknown := mediaTestJID("333", 0), mediaTestJID("444", 0)
 	inviteCall(t, func(it *inviteTest) {
@@ -700,18 +703,23 @@ func TestRingParticipant(t *testing.T) {
 		cache = reflect.NewAt(cache.Type(), unsafe.Pointer(cache.UnsafeAddr())).Elem()
 		cache.Set(reflect.MakeMap(cache.Type()))
 		phone, companion := third, mediaTestJID("333", 5)
-		entry := reflect.New(cache.Type().Elem()).Elem()
-		devices := entry.FieldByName("devices")
-		reflect.NewAt(devices.Type(), unsafe.Pointer(devices.UnsafeAddr())).Elem().Set(reflect.ValueOf([]types.JID{phone, companion}))
-		cache.SetMapIndex(reflect.ValueOf(third), entry)
+		for who, has := range map[types.JID][]types.JID{third: {phone, companion},
+			it.member.ToNonAD(): {it.member}, unknown: {unknown}, it.self.ToNonAD(): {it.self}} {
+			entry := reflect.New(cache.Type().Elem()).Elem()
+			devices := entry.FieldByName("devices")
+			reflect.NewAt(devices.Type(), unsafe.Pointer(devices.UnsafeAddr())).Elem().Set(reflect.ValueOf(has))
+			cache.SetMapIndex(reflect.ValueOf(who), entry)
+		}
 
-		roster := it.rosterNode("2", true, false)
-		roster.Content = append(roster.Content.([]waBinary.Node), waBinary.Node{Tag: "user",
-			Attrs: waBinary.Attrs{"jid": third, "state": "invited"}})
+		roster := func(tx, state string) waBinary.Node {
+			n := it.rosterNode(tx, true, false)
+			n.Content = append(n.Content.([]waBinary.Node), waBinary.Node{Tag: "user", Attrs: waBinary.Attrs{"jid": third, "state": state}})
+			return n
+		}
 		it.ring()
 		it.answer()
 		it.sends("the answer", "accept")
-		it.update(roster)
+		it.update(roster("2", "invited"))
 		it.kinds()
 		if err := it.call.RingParticipant(it.Context(), third.String()); err == nil {
 			it.Error("rung before the call runs")
@@ -752,6 +760,33 @@ func TestRingParticipant(t *testing.T) {
 		}
 		if it.endReason() != "" {
 			it.Error("the call ended")
+		}
+
+		it.kinds()
+		lock := reflect.ValueOf(it.eng.c.wa).Elem().FieldByName("userDevicesCacheLock")
+		lookup := (*sync.Mutex)(unsafe.Pointer(lock.UnsafeAddr()))
+		for _, tc := range []struct {
+			name, tx  string
+			meanwhile func()
+			want      string // the stanzas
+		}{
+			{"they joined", "3", func() { it.update(roster("4", "connected")) }, ""},
+			{"we left", "5", func() { _ = it.call.Hangup() }, "terminate"},
+		} {
+			it.update(roster(tc.tx, "invited"))
+			it.kinds()
+			lookup.Lock()
+			rung := make(chan error, 1)
+			go func() { rung <- it.call.RingParticipant(it.Context(), third.String()) }()
+			for stacks := make([]byte, 1<<20); !bytes.Contains(stacks[:runtime.Stack(stacks, true)], []byte("GetUserDevices")); {
+				runtime.Gosched()
+			}
+			tc.meanwhile()
+			lookup.Unlock()
+			if err := <-rung; err == nil {
+				it.Errorf("%s meanwhile: rung", tc.name)
+			}
+			it.sends(tc.name+" meanwhile", tc.want)
 		}
 	})
 }
