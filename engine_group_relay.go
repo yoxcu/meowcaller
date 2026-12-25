@@ -349,7 +349,7 @@ func (e *engine) moveGroupRelay(
 }
 
 // groupRelayRoster is a copy of the call's committed roster if it has a relay, else nil.
-// follow is false for a 1:1 call whose rosters named only the peer (peerOnly): it stays on
+// follow is false for a 1:1 call whose rosters named only the peer (multiParty): it stays on
 // the relay it was set up with.
 func (e *engine) groupRelayRoster(callID string) (roster *groupCallUpdate, follow bool) {
 	e.mu.Lock()
@@ -359,5 +359,5 @@ func (e *engine) groupRelayRoster(callID string) (roster *groupCallUpdate, follo
 		return nil, false
 	}
 	cloned := cloneGroupCallUpdate(*m.groupUpdate)
-	return &cloned, !m.peerOnly
+	return &cloned, m.multiParty()
 }

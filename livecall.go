@@ -56,7 +56,10 @@ type Call struct {
 	// peerKeyframeWanted is set by RequestPeerKeyframe and cleared by the media loop
 	// when it sends the PLI.
 	peerKeyframeWanted atomic.Bool
-	mediaPaused        atomic.Bool // SetMediaPaused
+	// participantKeyframes is the same for RequestParticipantKeyframe, by video SSRC.
+	participantKeyframesMu sync.Mutex
+	participantKeyframes   map[uint32]bool
+	mediaPaused            atomic.Bool // SetMediaPaused
 }
 
 // GroupCallState is a sanitized group-call roster. Transaction zero may contain
@@ -736,6 +739,37 @@ func (c *Call) RequestPeerKeyframe() error {
 	}
 	c.peerKeyframeWanted.Store(true)
 	return nil
+}
+
+// RequestParticipantKeyframe is RequestPeerKeyframe for one participant of a group call:
+// only a video packet with this SSRC (ParticipantVideoFrame.SSRC) sends the PLI, so the
+// request cannot go to whoever's packet comes next.
+func (c *Call) RequestParticipantKeyframe(ssrc uint32) error {
+	if c.State() == CallPhaseEnded {
+		return errors.New("meowcaller: call is not active")
+	}
+	c.participantKeyframesMu.Lock()
+	defer c.participantKeyframesMu.Unlock()
+	if c.participantKeyframes == nil {
+		c.participantKeyframes = make(map[uint32]bool)
+	}
+	c.participantKeyframes[ssrc] = true
+	return nil
+}
+
+// keyframeWanted reports whether the application asked for a key frame that a PLI to ssrc
+// answers; keyframeRequested clears that once the PLI goes out.
+func (c *Call) keyframeWanted(ssrc uint32) bool {
+	c.participantKeyframesMu.Lock()
+	defer c.participantKeyframesMu.Unlock()
+	return c.peerKeyframeWanted.Load() || c.participantKeyframes[ssrc]
+}
+
+func (c *Call) keyframeRequested(ssrc uint32) {
+	c.participantKeyframesMu.Lock()
+	defer c.participantKeyframesMu.Unlock()
+	c.peerKeyframeWanted.Store(false)
+	delete(c.participantKeyframes, ssrc)
 }
 
 func (c *Call) requestVideoKeyframe() {

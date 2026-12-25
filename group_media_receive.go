@@ -24,8 +24,10 @@ type decodedParticipantAudio struct {
 	PID           uint32
 	HasPID        bool
 	SSRC          uint32
+	PayloadType   uint8
 	Sequence      uint16
 	Timestamp     uint32
+	Marker        bool
 	PCM           []float32
 }
 
@@ -37,7 +39,10 @@ type unprotectedParticipantMedia struct {
 	HasPID        bool
 	Header        rtp.RtpHeader
 	Payload       []byte
-	receiver      *participantAudioReceiver
+	// Audio is the voice packet of the same participant this packet carried, if any; Payload
+	// is without it.
+	Audio    *decodedParticipantAudio
+	receiver *participantAudioReceiver
 }
 
 type participantAudioReceiver struct {
@@ -56,6 +61,33 @@ type participantAudioReceiver struct {
 	appDataPipe   *MediaPipeline
 	srtcp         *mediaSrtcpReceiver
 	decoder       participantAudioDecoder
+	// auxiliaryROC is the ROC state of the streams read only for the audio they carry.
+	auxiliaryROC map[uint32]*srtp.RecvRocTracker
+	heard        sequenceWindow
+}
+
+// sequenceWindow knows which of the newest 64 sequence numbers of a stream were taken.
+type sequenceWindow struct {
+	started bool
+	newest  uint16
+	taken   uint64
+}
+
+// take marks seq and reports whether it is new. A number from before the window is a stream
+// that started over, not a repetition.
+func (w *sequenceWindow) take(seq uint16) bool {
+	ahead := int(int16(seq - w.newest))
+	switch {
+	case !w.started || ahead <= -64:
+		*w = sequenceWindow{started: true, newest: seq, taken: 1}
+	case ahead > 0:
+		w.newest, w.taken = seq, w.taken<<ahead|1
+	case w.taken&(1<<-ahead) != 0:
+		return false
+	default:
+		w.taken |= 1 << -ahead
+	}
+	return true
 }
 
 type installedGroupRawEpoch struct {
@@ -118,6 +150,7 @@ type participantReceiveRegistry struct {
 	hasEpoch         bool
 	log              zerolog.Logger
 	names            jidNames
+	carriedUnread    sync.Once
 }
 
 func newParticipantReceiveRegistry(
@@ -754,7 +787,10 @@ func (r *participantReceiveRegistry) RekeyFallback(peerLID string) error {
 	return nil
 }
 
-func (r *participantReceiveRegistry) UnprotectVideo(packet []byte) (unprotectedParticipantMedia, bool) {
+// UnprotectVideo decrypts a packet of a participant's camera. Audio it carries is split off
+// and decoded only if multiParty (engineCall.multiParty): a 1:1 call's payload stays as it
+// always was, whatever its rosters name, and the first such packet is logged.
+func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bool) (unprotectedParticipantMedia, bool) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/cbe1446dabb5842362b1a4362d4100ec15d8254f/datasheets/group-media-key-epoch.md#L104-L136
 	header, ok := rtp.ParseRtpHeader(packet)
 	if !ok {
@@ -773,7 +809,65 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte) (unprotectedP
 	if !ok {
 		return unprotectedParticipantMedia{}, false
 	}
-	return receiver.unprotectedMedia(authenticatedHeader, payload), true
+	var audio *decodedParticipantAudio
+	if rest, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil && !multiParty {
+		r.carriedUnread.Do(func() {
+			r.log.Warn().Msg("a video packet of a 1:1 call carries audio, which is not read there")
+		})
+	} else if carried != nil {
+		payload, audio = rest, receiver.decodeCarried(carried)
+	}
+	media := receiver.unprotectedMedia(authenticatedHeader, payload)
+	media.Audio = audio
+	return media, true
+}
+
+// UnprotectAuxiliary returns the audio carried by a packet of a participant's stream that
+// is read for nothing else, such as video FEC. Not for a 1:1 call, as UnprotectVideo.
+func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) *decodedParticipantAudio {
+	header, ok := rtp.ParseRtpHeader(packet)
+	if !ok {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	receiver := r.bySRTCPSSRC[header.Ssrc]
+	if receiver == nil {
+		return nil
+	}
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	roc := receiver.auxiliaryROC[header.Ssrc]
+	if roc == nil {
+		roc = &srtp.RecvRocTracker{}
+	}
+	_, payload, ok := receiver.pipe.unprotect(packet, roc)
+	if !ok {
+		return nil
+	}
+	if receiver.auxiliaryROC == nil {
+		receiver.auxiliaryROC = make(map[uint32]*srtp.RecvRocTracker)
+	}
+	receiver.auxiliaryROC[header.Ssrc] = roc
+	if _, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil {
+		return receiver.decodeCarried(carried)
+	}
+	return nil
+}
+
+// decodeCarried decodes the audio packet carried by an authenticated packet of r's other
+// streams, nil if it is refused: another participant's, or one heard already. r.mu must be
+// held.
+func (r *participantAudioReceiver) decodeCarried(carried []byte) *decodedParticipantAudio {
+	header, ok := rtp.ParseRtpHeader(carried)
+	size, sized := rtp.RtpHeaderByteLength(carried)
+	if !ok || !sized || size >= len(carried) || header.Ssrc != r.ssrc ||
+		!rtp.IsWhatsappOpusRtpPayload(header.PayloadType) || !r.heard.take(header.SequenceNumber) ||
+		!r.pipe.acceptCarried(header.SequenceNumber) {
+		return nil
+	}
+	audio := r.decodeAudio(header, carried[size:])
+	return &audio
 }
 
 func (r *participantReceiveRegistry) UnprotectAppData(packet []byte) (unprotectedParticipantMedia, bool) {
@@ -895,11 +989,17 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 			Msg("participant audio failed authentication")
 		return decodedParticipantAudio{}, false
 	}
-	pcm := receiver.decoder.Decode(payload)
+	receiver.heard.take(authenticatedHeader.SequenceNumber)
+	return receiver.decodeAudio(authenticatedHeader, payload), true
+}
+
+// decodeAudio decodes one authenticated audio packet, sent alone or carried by another.
+func (r *participantAudioReceiver) decodeAudio(header rtp.RtpHeader, payload []byte) decodedParticipantAudio {
 	return decodedParticipantAudio{
-		ParticipantID: receiver.participantID,
-		UserJID:       receiver.userJID, DeviceJID: receiver.deviceJID,
-		PID: receiver.pid, HasPID: receiver.hasPID, SSRC: authenticatedHeader.Ssrc,
-		Sequence: authenticatedHeader.SequenceNumber, Timestamp: authenticatedHeader.Timestamp, PCM: pcm,
-	}, true
+		ParticipantID: r.participantID,
+		UserJID:       r.userJID, DeviceJID: r.deviceJID,
+		PID: r.pid, HasPID: r.hasPID, SSRC: header.Ssrc, PayloadType: header.PayloadType,
+		Sequence: header.SequenceNumber, Timestamp: header.Timestamp, Marker: header.Marker,
+		PCM: r.decoder.Decode(payload),
+	}
 }

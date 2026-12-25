@@ -73,7 +73,7 @@ type engineCall struct {
 	appDataTx         *appDataSender
 	rekeyPeer         func(string) error
 	group             bool
-	peerOnly          bool // group only by rosters that named nobody but the peer: still a 1:1 call to onReject
+	peerOnly          bool // group only by rosters that named nobody but the peer: still a 1:1 call (multiParty)
 	groupUpdate       *groupCallUpdate
 	groupReceivers    *participantReceiveRegistry
 	groupRawEpoch     []byte
@@ -95,6 +95,18 @@ type engineCall struct {
 	// arrives; until Answer it stays inert (no media, no key epoch of ours), so an
 	// integrator that never answers leaves it ringing instead of half joined.
 	answered bool
+}
+
+// multiParty reports whether m is a call of more than the peer and us: placed, joined or
+// offered as a group call, or a 1:1 call that got a second member. The caller holds e.mu.
+func (m *engineCall) multiParty() bool { return m.group && !m.peerOnly }
+
+// multiParty is engineCall.multiParty of the call, false once it is over. It takes e.mu.
+func (e *engine) multiParty(callID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.calls[callID]
+	return m != nil && m.multiParty()
 }
 
 // unansweredGroupInvite reports whether m is an incoming group call that Answer has
@@ -983,7 +995,7 @@ func (e *engine) onReject(ev *events.CallReject) {
 	// A member's decline leaves a group call running, one that still rings here too: that
 	// ends only when our own account declined on another device. A 1:1 call whose rosters
 	// named only the peer ends as one.
-	member := m.group && !m.peerOnly && !(m.unansweredGroupInvite() && e.c.ownOtherDevice(ev.From))
+	member := m.multiParty() && !(m.unansweredGroupInvite() && e.c.ownOtherDevice(ev.From))
 	e.mu.Unlock()
 	if member {
 		e.c.log.Info().
@@ -1243,9 +1255,11 @@ func (e *engine) onVideoStanza(v *waBinary.Node) {
 	case signaling.VideoStateDisabled, signaling.VideoStateStopped:
 		m.remoteVideo = false
 	case signaling.VideoStateUpgradeAccept:
-		m.localVideo = true
-		m.videoGate = false
-		announceEnabled = true
+		if !m.multiParty() { // no one member of a group call turns our camera on for all
+			m.localVideo = true
+			m.videoGate = false
+			announceEnabled = true
+		}
 	case signaling.VideoStateUpgradeReject, signaling.VideoStateUpgradeCancel:
 		m.peerVideoUpgrade = false
 		if m.videoGate {

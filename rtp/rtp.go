@@ -30,6 +30,9 @@ const (
 	VideoMediaFrameInfoIDR      uint8  = 0x08
 	VideoMediaFrameInfoDelta    uint8  = 0x20
 
+	// oneByteExtensionProfile is RFC 8285's profile; WhatsApp reads its elements under both.
+	oneByteExtensionProfile uint16 = 0xbede
+
 	rtpVersion          = 2
 	srtpAuthTagLen      = 10
 	srtpAuthTagLenShort = 4
@@ -224,6 +227,53 @@ func RtpExtensionProfileAndData(data []byte) (uint16, []byte, bool) {
 		return 0, nil, false
 	}
 	return binary.BigEndian.Uint16(data[extensionOffset : extensionOffset+2]), data[dataStart:dataEnd], true
+}
+
+// carriedAudioExtension is the one-byte extension element that says where a packet's own
+// media ends; SplitCarriedAudio has the details.
+const carriedAudioExtension = 7
+
+// SplitCarriedAudio splits the decrypted payload of packet into the packet's own media and
+// the audio packet it carries, nil if none. In a video call a WhatsApp client hands its next
+// audio packet to the next video (or video FEC) packet instead of sending it alone: a two-byte
+// extension element gives the length of the packet's own media, and a whole audio RTP
+// packet, header and payload without a tag, follows it. An offset of zero, or one with
+// nothing behind it, carries nothing. RTP padding of a carrier belongs to its own media.
+func SplitCarriedAudio(packet, payload []byte) (media, audio []byte) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/42d44661f1d430f9277df7d6afff939e4a70ede7/wacore/src/voip/rtp.rs#L340-L420
+	offset := carriedAudioOffset(packet)
+	if offset == 0 || offset >= len(payload) {
+		return payload, nil
+	}
+	media, audio = payload[:offset], payload[offset:]
+	if packet[0]&0x20 != 0 {
+		if padding := int(media[offset-1]); padding != 0 && padding <= offset {
+			media = media[:offset-padding]
+		}
+	}
+	return media, audio
+}
+
+func carriedAudioOffset(packet []byte) int {
+	profile, ext, ok := RtpExtensionProfileAndData(packet)
+	if !ok || (profile != WhatsappRtpExtensionProfile && profile != oneByteExtensionProfile) {
+		return 0
+	}
+	for i := 0; i < len(ext); {
+		id, length := ext[i]>>4, int(ext[i]&0x0f)+1
+		i++
+		if id == 0 {
+			continue
+		}
+		if id == 15 || i+length > len(ext) {
+			return 0
+		}
+		if id == carriedAudioExtension && length == 2 {
+			return int(binary.BigEndian.Uint16(ext[i:]))
+		}
+		i += length
+	}
+	return 0
 }
 
 // ParseWhatsappVideoExtension decodes WhatsApp's one-byte-header video extensions.

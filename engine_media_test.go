@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +100,45 @@ func TestRequestPeerKeyframeInsideThrottleStaysPending(t *testing.T) {
 	}
 	if takeVideoPLI(call, false, lastSent, 1, now.Add(3*videoPLIInterval)) {
 		t.Fatal("request stayed pending after its PLI went out")
+	}
+}
+
+// A request for one participant waits for a packet of its own, whoever sends in between,
+// and two participants' requests are two.
+func TestRequestParticipantKeyframeReachesOnlyItsSender(t *testing.T) {
+	call := &Call{}
+	lastSent := make(map[uint32]time.Time)
+	now := time.Unix(100, 0)
+	for _, ssrc := range []uint32{2, 3} {
+		if err := call.RequestParticipantKeyframe(ssrc); err != nil {
+			t.Fatalf("RequestParticipantKeyframe: %v", err)
+		}
+	}
+	var asked []uint32
+	for range 2 {
+		for _, ssrc := range []uint32{1, 2, 3} {
+			if takeVideoPLI(call, false, lastSent, ssrc, now) {
+				asked = append(asked, ssrc)
+			}
+		}
+		now = now.Add(time.Second)
+	}
+	if !slices.Equal(asked, []uint32{2, 3}) {
+		t.Fatalf("PLIs went to %v, want one each to 2 and 3", asked)
+	}
+	// Inside the throttle the request stays pending.
+	if err := call.RequestParticipantKeyframe(2); err != nil {
+		t.Fatalf("RequestParticipantKeyframe: %v", err)
+	}
+	last := lastSent[2]
+	if takeVideoPLI(call, false, lastSent, 2, last.Add(videoPLIInterval/2)) {
+		t.Fatal("request inside the throttle sent a PLI")
+	}
+	if !takeVideoPLI(call, false, lastSent, 2, last.Add(videoPLIInterval)) {
+		t.Fatal("request inside the throttle was lost")
+	}
+	if err := (&Call{phase: CallPhaseEnded}).RequestParticipantKeyframe(1); err == nil {
+		t.Fatal("RequestParticipantKeyframe on an ended call returned nil")
 	}
 }
 
