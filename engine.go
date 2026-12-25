@@ -45,8 +45,8 @@ type engine struct {
 	// encryptCallKey encrypts a call key for one device (encryptCallKeyForDevice); tests
 	// have no Signal sessions.
 	encryptCallKey func(ctx context.Context, device types.JID, key []byte) (ciphertext []byte, encType string, needIdentity bool, err error)
-	// groupExitStanzas is Client.SetGroupExitStanzas.
-	groupExitStanzas atomic.Bool
+	// groupRejects is Client.SetGroupRejects.
+	groupRejects atomic.Bool
 }
 
 // engineCall is the engine's per-call state: the public Call handle plus the inputs
@@ -737,7 +737,7 @@ func (e *engine) reject(c *Call) error {
 	rej := signaling.BuildReject(c.id, to, creator)
 	rej.Attrs["id"] = e.nextCallNodeID()
 	if ended := e.finishCall(c.id, "rejected"); c.groupInvite {
-		if !e.tellsGroupExit(c, ended) {
+		if !e.tellsGroupExit(c, ended, e.groupRejects.Load()) {
 			return nil
 		}
 		rej.GetChildren()[0].Attrs["count"] = "0"
@@ -751,17 +751,20 @@ func (e *engine) reject(c *Call) error {
 // hangup ends a call (either direction) and tears down its media.
 func (e *engine) hangup(c *Call) error { return e.terminate(c, "hangup") }
 
-// terminate ends a call from here, with reason for its OnEnd, and tells the peer (for a
-// group call that others started: tellsGroupExit).
+// terminate ends a call from here, with reason for its OnEnd, and tells the peer. In a group
+// call that others started it says that this device leaves: the call goes on for them, and
+// this device may join again. One that still rings here only ends here: we are not in it.
 func (e *engine) terminate(c *Call, reason string) error {
 	m := e.lookup(c.id)
-	to, creator := c.peer, c.peer
+	to, creator, accepted := c.peer, c.peer, false
 	if m != nil {
-		to, creator = m.from, m.creator
+		e.mu.Lock()
+		to, creator, accepted = m.from, m.creator, m.accepted
+		e.mu.Unlock()
 	}
 	term := signaling.BuildTerminate(&signaling.TerminateParams{CallID: c.id, To: to, CallCreator: creator})
 	term.Attrs["id"] = e.nextCallNodeID()
-	if ended := e.finishCall(c.id, reason); c.groupInvite && !e.tellsGroupExit(c, ended) {
+	if ended := e.finishCall(c.id, reason); c.groupInvite && !e.tellsGroupExit(c, ended, accepted) {
 		return nil
 	}
 	if err := e.transmitCallNode(context.Background(), term); err != nil {

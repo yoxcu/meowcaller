@@ -137,14 +137,13 @@ func (e *engine) endWithoutMedia(c *Call, m *engineCall) {
 	}
 }
 
-// tellsGroupExit reports whether the end of c, a group invite, is told to WhatsApp: only
-// if ended (this end is the one that ended it) and with SetGroupExitStanzas.
-func (e *engine) tellsGroupExit(c *Call, ended bool) bool {
-	tells := e.groupExitStanzas.Load()
+// tellsGroupExit logs the end of c, a group invite, and reports whether it is told to
+// WhatsApp: only if ended (this end is the one that ended it) and stanza (its kind is told).
+func (e *engine) tellsGroupExit(c *Call, ended, stanza bool) bool {
 	if ended {
-		e.c.log.Info().Str("call_id", c.id).Bool("stanza", tells).Msg("left a group call that others started")
+		e.c.log.Info().Str("call_id", c.id).Bool("stanza", stanza).Msg("left a group call that others started")
 	}
-	return ended && tells
+	return ended && stanza
 }
 
 // The kinds of a GroupStep.

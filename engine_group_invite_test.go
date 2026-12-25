@@ -495,7 +495,7 @@ func TestGroupInviteWithoutMedia(t *testing.T) {
 				if r := it.endReason(); r != tc.want || it.entry() != nil {
 					t.Fatalf("end %q after %s, want %q", r, time.Since(start), tc.want)
 				}
-				it.sends("the end", "accept")
+				it.sends("the end", "accept terminate")
 			})
 		})
 	}
@@ -533,18 +533,24 @@ func TestGroupInviteWithoutMedia(t *testing.T) {
 	})
 }
 
-// How a group call that others started is left: silently by default, with one stanza once
-// switched on. The media's end counts as leaving too.
+// How a group call that others started ends here: leaving it, also by the media's end, is
+// always told with one terminate; before our accept nothing is told, but for a reject once
+// that is switched on.
 func TestGroupInviteExit(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		leave func(it *inviteTest)
-		want  string // the stanza once switched on
+		name    string
+		rejects bool
+		leave   func(it *inviteTest)
+		want    string // the stanza; none if empty
 	}{
-		{"hangup", func(it *inviteTest) { it.answer(); _ = it.call.Hangup() }, "terminate"},
-		{"reject", func(it *inviteTest) { _ = it.call.Reject() }, "reject"},
-		{"no media", func(it *inviteTest) { it.answer(); time.Sleep(groupMediaLimit) }, "terminate"},
-		{"lost relay", func(it *inviteTest) {
+		{"hangup", false, func(it *inviteTest) { it.answer(); _ = it.call.Hangup() }, "terminate"},
+		{"hangup, rejects on", true, func(it *inviteTest) { it.answer(); _ = it.call.Hangup() }, "terminate"},
+		{"hangup while it rings", true, func(it *inviteTest) { _ = it.call.Hangup() }, ""},
+		{"reject", false, func(it *inviteTest) { _ = it.call.Reject() }, ""},
+		{"reject, switched on", true, func(it *inviteTest) { _ = it.call.Reject() }, "reject"},
+		{"only here", true, func(it *inviteTest) { it.call.EndLocally("answered elsewhere") }, ""},
+		{"no media", false, func(it *inviteTest) { it.answer(); time.Sleep(groupMediaLimit) }, "terminate"},
+		{"lost relay", false, func(it *inviteTest) {
 			it.memberKey(1)
 			it.answer()
 			it.update(it.rosterNode("2", true, false), inviteRelay(relayA, "k", "1"))
@@ -553,38 +559,36 @@ func TestGroupInviteExit(t *testing.T) {
 			ch.Close()
 		}, "terminate"},
 	} {
-		for _, on := range []bool{false, true} {
-			inviteCall(t, func(it *inviteTest) {
-				it.eng.c.SetGroupExitStanzas(on)
-				it.ring()
-				tc.leave(it)
-				synctest.Wait()
-				var exits []waBinary.Node
-				it.eng.mu.Lock()
-				for _, n := range it.sent {
-					if n.GetChildren()[0].Tag != "accept" {
-						exits = append(exits, n)
-					}
+		inviteCall(t, func(it *inviteTest) {
+			it.eng.c.SetGroupRejects(tc.rejects)
+			it.ring()
+			tc.leave(it)
+			synctest.Wait()
+			var exits []waBinary.Node
+			it.eng.mu.Lock()
+			for _, n := range it.sent {
+				if n.GetChildren()[0].Tag != "accept" {
+					exits = append(exits, n)
 				}
-				it.sent = nil
-				it.eng.mu.Unlock()
-				if it.endReason() == "" {
-					t.Fatalf("%s: the call goes on", tc.name)
+			}
+			it.sent = nil
+			it.eng.mu.Unlock()
+			if it.endReason() == "" {
+				t.Fatalf("%s: the call goes on", tc.name)
+			}
+			if tc.want == "" {
+				if len(exits) != 0 {
+					t.Fatalf("%s: sent %v", tc.name, exits)
 				}
-				if !on {
-					if len(exits) != 0 {
-						t.Fatalf("%s: sent %v", tc.name, exits)
-					}
-				} else if len(exits) != 1 || exits[0].GetChildren()[0].Tag != tc.want || exits[0].Attrs["to"] != types.NewJID("CID", "call") ||
-					tc.want == "reject" && exits[0].GetChildren()[0].Attrs["count"] != "0" {
-					t.Fatalf("%s: sent %v, want one %s to the call", tc.name, exits, tc.want)
-				}
-				// The call is over: nothing more, whoever asks.
-				_ = it.call.Hangup()
-				_ = it.call.Reject()
-				it.sends(tc.name+" twice", "")
-			})
-		}
+			} else if len(exits) != 1 || exits[0].GetChildren()[0].Tag != tc.want || exits[0].Attrs["to"] != types.NewJID("CID", "call") ||
+				tc.want == "reject" && exits[0].GetChildren()[0].Attrs["count"] != "0" {
+				t.Fatalf("%s: sent %v, want one %s to the call", tc.name, exits, tc.want)
+			}
+			// The call is over: nothing more, whoever asks.
+			_ = it.call.Hangup()
+			_ = it.call.Reject()
+			it.sends(tc.name+" twice", "")
+		})
 	}
 }
 
