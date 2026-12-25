@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/srtp"
@@ -656,19 +658,24 @@ func TestOtherCallsTellWhatsAppTheirEnd(t *testing.T) {
 
 // The server's refusal ends a call when it is the offer's, or a 1:1 call's accept; a
 // refused accept of a group call waits for groupMediaLimit, any other stanza's says
-// nothing about the call.
+// nothing about the call, nor does an offer's once the call is active: it rang one person.
 func TestCallAckError(t *testing.T) {
 	for _, tc := range []struct {
 		stanza string
 		group  bool
+		phase  CallPhase
 		ends   bool
 	}{
-		{"offer", false, true}, {"offer", true, true}, {"", false, true}, {"", true, true},
-		{"accept", false, true}, {"accept", true, false},
-		{"preaccept", false, false}, {"enc_rekey", true, false}, {"video", false, false}, {"relaylatency", false, false},
+		{"offer", false, CallPhaseCalling, true}, {"offer", true, CallPhaseCalling, true},
+		{"offer", true, CallPhaseConnecting, true}, {"offer", true, CallPhaseActive, false},
+		{"", false, CallPhaseCalling, true}, {"", true, CallPhaseCalling, true},
+		{"accept", false, CallPhaseCalling, true}, {"accept", true, CallPhaseCalling, false},
+		{"preaccept", false, CallPhaseCalling, false}, {"enc_rekey", true, CallPhaseCalling, false},
+		{"video", false, CallPhaseCalling, false}, {"relaylatency", false, CallPhaseCalling, false},
 	} {
 		eng, call := testEngineWithOutgoingCall()
 		eng.calls["CID"].group = tc.group
+		call.phase = tc.phase
 		reason := ""
 		call.OnEnd(func(r string) { reason = r })
 		ack := &waBinary.Node{Tag: "ack", Attrs: waBinary.Attrs{"class": "call", "error": "500"},
@@ -678,9 +685,84 @@ func TestCallAckError(t *testing.T) {
 		}
 		eng.onCallAck(ack)
 		if ended := reason == "server:500"; ended != tc.ends || (eng.lookup("CID") == nil) != tc.ends {
-			t.Errorf("%q refused, group %v: ended %v (%q), want %v", tc.stanza, tc.group, ended, reason, tc.ends)
+			t.Errorf("%q refused, group %v, phase %v: ended %v (%q), want %v", tc.stanza, tc.group, tc.phase, ended, reason, tc.ends)
 		}
 	}
+}
+
+// Ringing a member of a call that others started again: one offer to their account with
+// their devices and only who is connected in its roster, without a key or a relay. Nobody
+// who is connected, unknown or us, and nobody before the call runs.
+func TestRingParticipant(t *testing.T) {
+	third, unknown := mediaTestJID("333", 0), mediaTestJID("444", 0)
+	inviteCall(t, func(it *inviteTest) {
+		cache := reflect.ValueOf(it.eng.c.wa).Elem().FieldByName("userDevicesCache")
+		cache = reflect.NewAt(cache.Type(), unsafe.Pointer(cache.UnsafeAddr())).Elem()
+		cache.Set(reflect.MakeMap(cache.Type()))
+		phone, companion := third, mediaTestJID("333", 5)
+		entry := reflect.New(cache.Type().Elem()).Elem()
+		devices := entry.FieldByName("devices")
+		reflect.NewAt(devices.Type(), unsafe.Pointer(devices.UnsafeAddr())).Elem().Set(reflect.ValueOf([]types.JID{phone, companion}))
+		cache.SetMapIndex(reflect.ValueOf(third), entry)
+
+		roster := it.rosterNode("2", true, false)
+		roster.Content = append(roster.Content.([]waBinary.Node), waBinary.Node{Tag: "user",
+			Attrs: waBinary.Attrs{"jid": third, "state": "invited"}})
+		it.ring()
+		it.answer()
+		it.sends("the answer", "accept")
+		it.update(roster)
+		it.kinds()
+		if err := it.call.RingParticipant(it.Context(), third.String()); err == nil {
+			it.Error("rung before the call runs")
+		}
+		it.call.setPhase(CallPhaseActive)
+		for _, who := range []types.JID{it.member, unknown, it.self} {
+			if err := it.call.RingParticipant(it.Context(), who.ToNonAD().String()); err == nil {
+				it.Errorf("%s rung", who)
+			}
+		}
+		it.sends("the refusals", "")
+
+		if err := it.call.RingParticipant(it.Context(), third.String()); err != nil {
+			it.Fatal(err)
+		}
+		synctest.Wait()
+		if len(it.sent) != 1 || it.sent[0].Attrs["to"] != third {
+			it.Fatalf("sent %v", it.sent)
+		}
+		offer := it.sent[0].GetChildren()[0]
+		if offer.Tag != "offer" || offer.Attrs["call-id"] != "CID" || offer.Attrs["call-creator"] != it.member {
+			it.Errorf("the offer %v", offer.Attrs)
+		}
+		if got := childTags(offer); got != "audio net destination group_info" {
+			it.Errorf("its children %q", got)
+		}
+		destination, info := offer.GetChildByTag("destination"), offer.GetChildByTag("group_info")
+		var to, in []any
+		for _, n := range destination.GetChildren() {
+			to = append(to, n.Attrs["jid"])
+		}
+		for _, n := range info.GetChildren() {
+			in = append(in, n.Attrs["jid"], n.Attrs["state"])
+		}
+		if !slices.Equal(to, []any{phone, companion}) ||
+			!slices.Equal(in, []any{it.self.ToNonAD(), "connected", it.member.ToNonAD(), "connected"}) {
+			it.Errorf("to %v, roster %v", to, in)
+		}
+		if it.endReason() != "" {
+			it.Error("the call ended")
+		}
+	})
+}
+
+// childTags are n's children by tag.
+func childTags(n waBinary.Node) string {
+	var tags []string
+	for _, c := range n.GetChildren() {
+		tags = append(tags, c.Tag)
+	}
+	return strings.Join(tags, " ")
 }
 
 // A key of ours goes to every device that can be keyed, with our identity where the
