@@ -34,6 +34,7 @@ type inviteTest struct {
 	keys   map[types.JID][]byte
 	broken map[types.JID]bool // devices that cannot be keyed
 	hangs  map[types.JID]bool // devices whose encryption waits for its deadline
+	slow   map[types.JID]bool // devices whose encryption takes a second
 }
 
 // inviteCall runs fn in a bubble, with an engine that has no call yet.
@@ -41,13 +42,16 @@ func inviteCall(t *testing.T, fn func(it *inviteTest)) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		it := &inviteTest{moveTest: newMoveTest(t), logs: &bytes.Buffer{}, keys: map[types.JID][]byte{},
-			broken: map[types.JID]bool{}, hangs: map[types.JID]bool{}}
+			broken: map[types.JID]bool{}, hangs: map[types.JID]bool{}, slow: map[types.JID]bool{}}
 		eng := it.eng
 		delete(eng.calls, "CID")
 		eng.c.log = zerolog.New(zerolog.SyncWriter(it.logs)).Level(zerolog.DebugLevel)
 		eng.c.wa = &whatsmeow.Client{Store: &store.Device{LID: it.self, Account: &waAdv.ADVSignedDeviceIdentity{Details: []byte("identity")}}}
 		eng.c.ownGroupJIDs = func() []types.JID { return []types.JID{it.self} }
-		eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		eng.sendCallNode = func(ctx context.Context, node waBinary.Node) error {
+			if ctx.Err() != nil { // as whatsmeow's socket
+				return ctx.Err()
+			}
 			if kind := node.GetChildren()[0].Tag; kind == it.refuse {
 				return errors.New("refused by the test")
 			}
@@ -60,6 +64,9 @@ func inviteCall(t *testing.T, fn func(it *inviteTest)) {
 			if it.hangs[device] {
 				<-ctx.Done()
 				return nil, "", false, ctx.Err()
+			}
+			if it.slow[device] {
+				time.Sleep(time.Second)
 			}
 			if it.broken[device] {
 				return nil, "", false, errors.New("no session")
@@ -249,9 +256,19 @@ func TestGroupInviteAnswered(t *testing.T) {
 			it.sends("the rekey request", "enc_rekey")
 			return relayA, it.keys[it.member]
 		}},
-		{"we make the key, asked while it rang", func(it *inviteTest) (string, []byte) {
+		{"asked while it rang and again after the accept", func(it *inviteTest) (string, []byte) {
 			it.ring()
 			it.update(it.rosterNode("2", false, true), relayOf(relayA))
+			it.sends("the request while it rings", "")
+			it.answer()
+			it.sends("the answer", "accept") // that roster does not have us in the call
+			it.update(it.rosterNode("3", true, true))
+			it.sends("the rekey request", "enc_rekey")
+			return relayA, it.keys[it.member]
+		}},
+		{"asked as a member before the accept is through", func(it *inviteTest) (string, []byte) {
+			it.ring()
+			it.update(it.rosterNode("2", true, true), relayOf(relayA))
 			it.sends("the request while it rings", "")
 			it.answer()
 			it.sends("the answer", "accept enc_rekey")
@@ -661,7 +678,7 @@ func TestGroupKeyFanout(t *testing.T) {
 			if m := it.entry(); !m.hasGroupEpoch || !bytes.Equal(m.groupRawEpoch, it.keys[third]) {
 				t.Fatal("the key we sent is not ours")
 			}
-			if !strings.Contains(it.logs.String(), "encrypt group epoch for") {
+			if !strings.Contains(it.logs.String(), "group epoch for") {
 				t.Errorf("the device without a key is not logged:\n%s", it.logs)
 			}
 		})
@@ -688,24 +705,48 @@ func TestGroupKeyFanout(t *testing.T) {
 			it.update(roster(it))
 			start := time.Now()
 			it.answer()
-			if took := time.Since(start); took != 0 {
-				t.Fatalf("Answer waited %s for the keys", took)
+			it.sends("the answer", "accept enc_rekey") // the member does not wait for the third
+			if took := time.Since(start); took != 0 || !it.entry().hasGroupEpoch {
+				t.Fatalf("the member's key took %s, in use %v", took, it.entry().hasGroupEpoch)
 			}
-			it.sends("the answer", "accept")
 			time.Sleep(groupRekeyTimeout)
-			// The member's key was ready, but its deadline is the fan-out's.
-			it.sends("the deadline", "enc_rekey")
-			if time.Since(start) != groupRekeyTimeout {
-				t.Fatalf("the fan-out took %s", time.Since(start))
+			it.sends("the deadline", "")
+			if !strings.Contains(it.logs.String(), "encrypt: context deadline exceeded") {
+				t.Fatalf("the third's failure is not logged:\n%s", it.logs)
 			}
+		})
+	})
+	t.Run("the server does not answer for the first one", func(t *testing.T) {
+		inviteCall(t, func(it *inviteTest) {
+			it.hangs[it.member] = true
+			it.ring()
+			it.update(roster(it))
+			it.answer()
+			it.sends("the answer", "accept enc_rekey")
+			time.Sleep(groupRekeyTimeout)
+		})
+	})
+	t.Run("the deadline is the encryption's alone", func(t *testing.T) {
+		inviteCall(t, func(it *inviteTest) {
+			encrypt := it.eng.encryptCallKey
+			it.eng.encryptCallKey = func(ctx context.Context, device types.JID, key []byte) ([]byte, string, bool, error) {
+				<-ctx.Done() // ready in its last moment
+				return encrypt(context.Background(), device, key)
+			}
+			it.ring()
+			it.update(roster(it))
+			it.answer()
+			time.Sleep(groupRekeyTimeout)
+			it.sends("the deadline", "accept enc_rekey enc_rekey")
 		})
 	})
 	t.Run("the call ends meanwhile", func(t *testing.T) {
 		inviteCall(t, func(it *inviteTest) {
-			it.hangs[third] = true
+			it.slow[it.member], it.slow[third] = true, true
 			it.ring()
 			it.update(roster(it))
 			it.answer()
+			synctest.Wait()
 			it.eng.onTerminate("CID", "")
 			time.Sleep(groupRekeyTimeout)
 			it.sends("a key for an ended call", "accept")
@@ -713,18 +754,67 @@ func TestGroupKeyFanout(t *testing.T) {
 	})
 }
 
-// A member's key that is as new as the kept request answers it: Answer makes none.
-func TestGroupInviteKeyAnswersTheKeptRequest(t *testing.T) {
+// A member's key that is as new as the roster's request answers it: Answer makes none.
+func TestGroupInviteKeyAnswersTheRequest(t *testing.T) {
 	for _, tc := range []struct {
 		key  uint32
 		want string
 	}{{1, "accept enc_rekey"}, {2, "accept"}, {3, "accept"}} {
 		inviteCall(t, func(it *inviteTest) {
 			it.ring()
-			it.update(it.rosterNode("2", false, true))
+			it.update(it.rosterNode("2", true, true))
 			it.memberKey(tc.key)
 			it.answer()
 			it.sends("the answer", tc.want)
+		})
+	}
+}
+
+// A request for a key that the roster of the moment does not make, or not of this very
+// device as a member, is not answered: our key would take the place of the members' own.
+func TestGroupInviteKeysOnlyAsAMember(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(it *inviteTest)
+		want string // after the accept
+	}{
+		{"asked while we only rang, superseded", func(it *inviteTest) {
+			it.update(it.rosterNode("2", false, true))
+			it.update(it.rosterNode("7", false, false))
+			it.answer()
+		}, ""},
+		{"asked as a member, superseded", func(it *inviteTest) {
+			it.update(it.rosterNode("2", true, true))
+			it.update(it.rosterNode("7", true, false))
+			it.answer()
+		}, ""},
+		{"a roster without us after the accept", func(it *inviteTest) {
+			it.answer()
+			it.update(it.rosterNode("2", false, true))
+		}, ""},
+		{"only our phone is in the call", func(it *inviteTest) {
+			it.answer()
+			phone := it.rosterNode("2", true, true)
+			device := it.self
+			device.Device++
+			phone.Content.([]waBinary.Node)[0].Content.([]waBinary.Node)[0].Attrs["jid"] = device
+			it.update(phone)
+		}, ""},
+		{"the request comes in a repeat of the roster", func(it *inviteTest) {
+			it.update(it.rosterNode("2", true, false))
+			it.update(it.rosterNode("2", true, true))
+			it.answer()
+		}, " enc_rekey"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inviteCall(t, func(it *inviteTest) {
+				it.ring()
+				tc.run(it)
+				it.sends("the answer", "accept"+tc.want)
+				if tc.want == "" {
+					it.memberKey(2) // refused if there were one of ours
+				}
+			})
 		})
 	}
 }

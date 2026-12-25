@@ -95,9 +95,6 @@ type engineCall struct {
 	// arrives; until Answer it stays inert (no media, no key epoch of ours), so an
 	// integrator that never answers leaves it ringing instead of half joined.
 	answered bool
-	// pendingRekey is the latest rekey request of an incoming group call that rang
-	// unanswered; Answer fans it out.
-	pendingRekey *groupCallUpdate
 }
 
 // unansweredGroupInvite reports whether m is an incoming group call that Answer has

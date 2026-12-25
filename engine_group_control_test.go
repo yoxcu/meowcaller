@@ -3,9 +3,11 @@ package meowcaller
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/purpshell/meowcaller/signaling"
 	"github.com/rs/zerolog"
@@ -357,7 +359,9 @@ func testGroupInvite() (*engine, *Call, types.JID, *bytes.Buffer, *[]waBinary.No
 	eng, call, creator := testGroupEngine("GROUP")
 	var buf bytes.Buffer
 	eng.c.log = zerolog.New(zerolog.SyncWriter(&buf)).Level(zerolog.DebugLevel)
-	eng.c.wa = &whatsmeow.Client{Store: &store.Device{LID: types.NewJID("1", types.HiddenUserServer)}}
+	self := types.NewJID("1", types.HiddenUserServer)
+	eng.c.wa = &whatsmeow.Client{Store: &store.Device{LID: self}}
+	eng.calls["GROUP"].selfLID = self.String()
 	var sent []waBinary.Node
 	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
 		sent = append(sent, node)
@@ -366,7 +370,7 @@ func testGroupInvite() (*engine, *Call, types.JID, *bytes.Buffer, *[]waBinary.No
 	return eng, call, creator, &buf, &sent
 }
 
-// rekeyGroupUpdate is a <call><group_update> whose roster asks for a new key epoch.
+// rekeyGroupUpdate is a <call><group_update> whose roster, just us, asks for a new key epoch.
 func rekeyGroupUpdate(creator types.JID, transactionID string) *waBinary.Node {
 	return &waBinary.Node{
 		Tag: "call",
@@ -383,6 +387,11 @@ func rekeyGroupUpdate(creator types.JID, transactionID string) *waBinary.Node {
 					"transaction-id": transactionID, "connected-limit": "32",
 					"media": "audio", "rekey": "1",
 				},
+				Content: []waBinary.Node{{
+					Tag:     "user",
+					Attrs:   waBinary.Attrs{"jid": types.NewJID("1", types.HiddenUserServer), "state": "connected"},
+					Content: []waBinary.Node{{Tag: "device", Attrs: waBinary.Attrs{"jid": types.NewJID("1", types.HiddenUserServer)}}},
+				}},
 			}},
 		}},
 	}
@@ -435,14 +444,14 @@ func TestUnansweredGroupInviteSendsNoRekey(t *testing.T) {
 			t.Fatalf("roster transaction = %d, want 2 (the update still applies)", state.TransactionID)
 		}
 		if len(*sent) != 0 || strings.Contains(buf.String(), "group rekey fanout failed") ||
-			!strings.Contains(buf.String(), "group rekey request deferred until Answer") {
+			!strings.Contains(buf.String(), "group rekey request not answered") {
 			t.Fatalf("unanswered invite: %d nodes sent, log:\n%s", len(*sent), buf)
 		}
 
 		if err := call.Answer(); err != nil {
 			t.Fatalf("Answer: %v", err)
 		}
-		synctest.Wait() // the kept request's fan-out
+		synctest.Wait() // the fan-out for the roster's request
 		buf.Reset()
 		// The roster has no other connected device, so the fanout that now runs stops
 		// with its own error before it encrypts anything.
@@ -469,9 +478,9 @@ func TestGroupRekeyRequestedBeforeAnswerFansOutAtAnswer(t *testing.T) {
 				eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "2"))
 				eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "3"))
 				m := eng.calls["GROUP"]
-				if len(*sent) != 0 || m.pendingRekey == nil || m.pendingRekey.TransactionID != 3 ||
+				if len(*sent) != 0 || !m.asksForGroupKey(3) ||
 					strings.Contains(buf.String(), "group rekey has no remote connected devices") {
-					t.Fatalf("unanswered call: %d nodes sent, pending %+v, log:\n%s", len(*sent), m.pendingRekey, buf)
+					t.Fatalf("unanswered call: %d nodes sent, still asked %v, log:\n%s", len(*sent), m.asksForGroupKey(3), buf)
 				}
 
 				buf.Reset()
@@ -479,10 +488,10 @@ func TestGroupRekeyRequestedBeforeAnswerFansOutAtAnswer(t *testing.T) {
 					t.Fatalf("Answer: %v", err)
 				}
 				synctest.Wait()
-				// The roster has no other connected device, so the fanout of the kept request
-				// stops with its own error before it encrypts anything.
-				if m.pendingRekey != nil || strings.Count(buf.String(), "group rekey has no remote connected devices") != 1 {
-					t.Fatalf("Answer did not fan out the request once, pending %+v, log:\n%s", m.pendingRekey, buf)
+				// The roster has no other connected device, so the fanout stops with its own error
+				// before it encrypts anything.
+				if strings.Count(buf.String(), "group rekey has no remote connected devices") != 1 {
+					t.Fatalf("Answer did not fan out the request once, log:\n%s", buf)
 				}
 			})
 		})
@@ -494,7 +503,7 @@ func TestOutgoingGroupCallFansOutRekey(t *testing.T) {
 	eng.calls["GROUP"].direction = CallDirectionOutgoing
 
 	eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "2"))
-	if strings.Contains(buf.String(), "deferred until Answer") ||
+	if strings.Contains(buf.String(), "group rekey request not answered") ||
 		!strings.Contains(buf.String(), "group rekey has no remote connected devices") {
 		t.Fatalf("outgoing group call skipped the fanout, log:\n%s", buf)
 	}
@@ -510,7 +519,7 @@ func TestAnsweredDirectCallThatTurnsGroupFansOutRekey(t *testing.T) {
 	}
 
 	eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "2"))
-	if !eng.calls["GROUP"].group || strings.Contains(buf.String(), "deferred until Answer") ||
+	if !eng.calls["GROUP"].group || strings.Contains(buf.String(), "group rekey request not answered") ||
 		!strings.Contains(buf.String(), "group rekey has no remote connected devices") {
 		t.Fatalf("escalated 1:1 call skipped the fanout, log:\n%s", buf)
 	}
@@ -663,7 +672,7 @@ func TestFillGroupPIDsKeepsHeldPIDs(t *testing.T) {
 	}
 }
 
-// rekeyMemberUpdate is rekeyGroupUpdate with one connected member, whose device has pid
+// rekeyMemberUpdate is rekeyGroupUpdate with another connected member, whose device has pid
 // unless that is "".
 func rekeyMemberUpdate(creator types.JID, transactionID, pid string) *waBinary.Node {
 	update := rekeyGroupUpdate(creator, transactionID)
@@ -672,18 +681,18 @@ func rekeyMemberUpdate(creator types.JID, transactionID, pid string) *waBinary.N
 		device["pid"] = pid
 	}
 	info := &update.Content.([]waBinary.Node)[0].Content.([]waBinary.Node)[0]
-	info.Content = []waBinary.Node{{
+	info.Content = append(info.Content.([]waBinary.Node), waBinary.Node{
 		Tag:     "user",
 		Attrs:   waBinary.Attrs{"jid": types.NewJID("400", types.HiddenUserServer), "state": "connected"},
 		Content: []waBinary.Node{{Tag: "device", Attrs: device}},
-	}}
+	})
 	return update
 }
 
 // A rekey request that repeats the committed transaction is answered with the PIDs it
 // brought, once: not again while it is being answered or once its epoch is installed.
 func TestRepeatedGroupRekeyRequest(t *testing.T) {
-	const noDevices, encrypting = "group rekey has no remote connected devices", "encrypt group epoch for"
+	const noDevices, encrypting = "group rekey has no remote connected devices", "encrypt: "
 	eng, _, creator, buf, _ := testGroupInvite()
 	// Without a Signal session the fan-out ends at the first device it encrypts for.
 	eng.c.wa = whatsmeow.NewClient(store.NoopDevice, waLog.Noop)
@@ -720,27 +729,29 @@ func TestRepeatedGroupRekeyRequest(t *testing.T) {
 	}
 }
 
-// Answer fans out a request kept while the call rang with the PIDs its repeat brought, and
+// Answer answers a request made while the call rang with the PIDs its repeat brought, and
 // claims it, so that another repeat does not key the call a second time.
-func TestDeferredGroupRekeyIsCompletedAndClaimed(t *testing.T) {
+func TestGroupRekeyAtAnswerIsCompletedAndClaimed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		eng, call, creator, buf, _ := testGroupInvite()
-		eng.c.wa = whatsmeow.NewClient(store.NoopDevice, waLog.Noop)
 		m := eng.calls["GROUP"]
+		encrypted := 0
+		eng.encryptCallKey = func(context.Context, types.JID, []byte) ([]byte, string, bool, error) {
+			encrypted++
+			time.Sleep(time.Second)
+			return nil, "", false, errors.New("no session")
+		}
 		eng.onUnknownCallEvent(rekeyMemberUpdate(creator, "2", ""))
 		eng.onUnknownCallEvent(rekeyMemberUpdate(creator, "2", "2"))
-		if m.pendingRekey == nil || !m.pendingRekey.Participants[0].Devices[0].HasPID {
-			t.Fatalf("kept request %+v, want the PID", m.pendingRekey)
-		}
-
-		var claimed uint32
-		call.OnStateChange(func(CallPhase) { claimed = m.groupRekeyTxID })
 		if err := call.Answer(); err != nil {
 			t.Fatalf("Answer: %v", err)
 		}
 		synctest.Wait()
-		if claimed != 2 || !strings.Contains(buf.String(), "encrypt group epoch for") {
-			t.Fatalf("claimed %d at Answer, want 2, log:\n%s", claimed, buf)
+		eng.onUnknownCallEvent(rekeyMemberUpdate(creator, "2", "2"))
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if encrypted != 1 || m.groupRekeyTxID != 0 {
+			t.Fatalf("encrypted %d times, want once; claim %d, log:\n%s", encrypted, m.groupRekeyTxID, buf)
 		}
 	})
 }

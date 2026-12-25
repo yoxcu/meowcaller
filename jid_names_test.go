@@ -208,7 +208,6 @@ var jidFormattedSites = map[string]int{
 	"engine_group_api.go discoverTargetDevices: e.c.names.jid(target)":                1,
 	"engine_group_api.go discoverGroupParticipants: e.c.names.jid(user)":              1,
 	"engine_group_control.go distributeRequestedGroupEpoch: e.c.names.jid(recipient)": 1,
-	"engine_group_control.go distributeRequestedGroupEpoch: e.c.names.jid(keyed[i])":  1,
 	"engine_media.go runMedia: e.c.names.text(selfLID)":                               1,
 	"engine_media.go runMedia: e.c.names.text(peerLID)":                               1,
 	"group_media_receive.go newReceiver: r.names.text(participantID)":                 1,

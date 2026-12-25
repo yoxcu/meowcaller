@@ -105,17 +105,13 @@ func (e *engine) answerGroup(c *Call, m *engineCall) error {
 		return fmt.Errorf("meowcaller: call %s ended while it was accepted", c.id)
 	}
 	m.answered = true
-	pending := m.pendingRekey
-	m.pendingRekey = nil
-	if pending != nil {
-		m.groupRekeyTxID = pending.TransactionID
-	}
+	roster := m.groupUpdate
 	e.mu.Unlock()
 	c.setPhase(CallPhaseConnecting)
-	if pending != nil {
-		// The call asked for a new key while it rang; we are a member now. Not on the
-		// caller's time: encrypting for a device can wait for the server.
-		go e.fanOutGroupRekey(*pending)
+	if roster != nil && roster.RekeyRequested {
+		// Asked before we were a member. Not on the caller's time: encrypting for a device
+		// can wait for the server.
+		go e.answerGroupRekey(c.id, roster.TransactionID)
 	}
 	if c.groupInvite {
 		time.AfterFunc(groupMediaLimit, func() { e.endWithoutMedia(c, m) })
