@@ -819,6 +819,30 @@ func TestGroupInviteKeysOnlyAsAMember(t *testing.T) {
 	}
 }
 
+// A relay that cannot be reached does not end the call if the roster names another one by
+// then: the offer's is only a stopgap. The same one again does.
+func TestGroupInviteRelayReplacedDuringTheFirstDial(t *testing.T) {
+	for _, host := range []string{relayB, relayA} {
+		inviteCall(t, func(it *inviteTest) {
+			it.ring(inviteRelay(relayA, "offered", "1"))
+			it.memberKey(1)
+			it.answer()
+			first := it.dialed(relayA)
+			it.update(it.rosterNode("2", true, false), inviteRelay(host, "real", "2"))
+			first.answer <- relayAnswer{err: errors.New("unreachable")}
+			if host == relayA {
+				if r := it.endReason(); r != "media_lost" {
+					t.Fatalf("the same relay: end %q", r)
+				}
+				return
+			}
+			ch := it.up(relayB)
+			ch.allocateFor(t, "token real", 2)
+			it.hears(ch, iota32())
+		})
+	}
+}
+
 // A group call takes no relay marked FNA while there is another, whoever started it; an
 // incoming 1:1 call goes on taking the caller's.
 func TestGroupInviteAvoidsFNA(t *testing.T) {

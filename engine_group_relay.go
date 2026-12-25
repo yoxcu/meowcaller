@@ -313,6 +313,20 @@ func (e *engine) refreshGroupRelay(
 	}
 }
 
+// relayAfterFailure is the relay the call's roster names now, for media that could not
+// start on failed; nil if that is still the one, or the call is over.
+func (e *engine) relayAfterFailure(ctx context.Context, callID string, failed *relayEndpoint) *relayData {
+	roster, follow := e.groupRelayRoster(callID)
+	if !follow || ctx.Err() != nil {
+		return nil
+	}
+	rd, err := groupRelayData(*roster)
+	if err != nil || failed != nil && getMediaRelayEndpoint(rd, false).addresses[0] == failed.addresses[0] {
+		return nil
+	}
+	return rd
+}
+
 func (e *engine) moveGroupRelay(
 	ctx context.Context,
 	link *relayLink,

@@ -252,8 +252,16 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		return err
 	}
 	ch, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, callersRelay)
-	if err != nil {
-		return err
+	for err != nil {
+		// As in refreshGroupRelay: the roster may name another relay meanwhile, above all
+		// after an offer's, which is only a stopgap.
+		next := e.relayAfterFailure(ctx, callID, getMediaRelayEndpoint(rd, callersRelay))
+		if next == nil {
+			return err
+		}
+		log.Warn().Err(err).Str("call_id", callID).Msg("the group call's relay moved while we could not reach it, trying the new one")
+		rd, callersRelay = next, false
+		ch, allocate, err = e.connectAndAllocate(ctx, rd, streamSsrcs, callersRelay)
 	}
 	defer ch.close(nil)
 	// A hangup ends the receive loop also on a relay that sends nothing (any more).
