@@ -1051,7 +1051,8 @@ func (e *engine) applyVoipSettingsCodec(m *engineCall, node *waBinary.Node, call
 // allocation arrives here (whatsmeow otherwise drops the ack), which is what lets the
 // caller bring up media. An error ack for the offer tears the call down, as does one for
 // the accept of a 1:1 call; a group call whose accept was refused has groupMediaLimit for
-// that. A refusal of any other stanza of ours leaves the call as it is.
+// that. A refusal of any other stanza of ours leaves the call as it is; so does one for an
+// offer in a call that is active, which only asks one more person (RingParticipant).
 func (e *engine) onCallAck(ack *waBinary.Node) {
 	if errCode := ack.AttrGetter().String("error"); errCode != "" {
 		callID := ""
@@ -1062,8 +1063,9 @@ func (e *engine) onCallAck(ack *waBinary.Node) {
 		e.mu.Lock()
 		m := e.calls[callID]
 		group := m != nil && m.group
+		active := m != nil && m.call != nil && m.call.State() == CallPhaseActive
 		e.mu.Unlock()
-		if refused != "" && refused != "offer" && (refused != "accept" || group) {
+		if refused != "" && (refused != "offer" || active) && (refused != "accept" || group) {
 			e.c.log.Warn().Str("call_id", callID).Str("error_code", errCode).Str("type", refused).
 				Msg("the server refused a stanza of the call; the call goes on")
 			return

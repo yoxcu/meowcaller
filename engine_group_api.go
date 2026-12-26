@@ -129,6 +129,11 @@ func (e *engine) ringParticipant(ctx context.Context, callID, target string) err
 		return err
 	}
 	targetLID = targetLID.ToNonAD()
+	// This may take a query: the call and its roster are read after it.
+	targetDevices, err := e.discoverTargetDevices(ctx, targetLID)
+	if err != nil {
+		return err
+	}
 	creator, participants, video, err := e.groupInviteRoster(callID)
 	if err != nil {
 		return err
@@ -152,10 +157,6 @@ func (e *engine) ringParticipant(ctx context.Context, callID, target string) err
 	}
 	if len(connected) == 0 {
 		return errors.New("meowcaller: group call has no connected participant roster")
-	}
-	targetDevices, err := e.discoverTargetDevices(ctx, targetLID)
-	if err != nil {
-		return err
 	}
 	node, err := signaling.BuildGroupInviteOffer(signaling.GroupInviteOfferParams{
 		CallID: callID, To: targetLID, CallCreator: creator,
