@@ -1,8 +1,10 @@
 package meowcaller
 
 import (
+	"bytes"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,6 +43,28 @@ func (v *participantVoice) packet(t *testing.T) []byte {
 		t.Fatalf("protect: %v", err)
 	}
 	return packet
+}
+
+// typedPacket is payload as v's packet seq of another payload type than ProtectAudio's.
+func (v *participantVoice) typedPacket(t *testing.T, payloadType uint8, seq uint16, payload []byte) []byte {
+	t.Helper()
+	packet, err := v.pipe.ProtectRTP(&rtp.RtpHeader{
+		PayloadType: payloadType, SequenceNumber: seq, Timestamp: uint32(seq) * FrameSamples, Ssrc: v.pipe.stream.Ssrc,
+	}, payload)
+	if err != nil {
+		t.Fatalf("protect: %v", err)
+	}
+	return packet
+}
+
+// redPayload is main in the SplitRed layer behind copies of the frames before it.
+func redPayload(main []byte, redundant ...[]byte) []byte {
+	var p []byte
+	for i, r := range redundant {
+		p = append(p, 0x80|byte(6*(len(redundant)-i)), byte(len(r)))
+	}
+	p = append(p, 0x00)
+	return append(p, slices.Concat(append(redundant, main)...)...)
 }
 
 func (v *participantVoice) payload(t *testing.T) []byte {
@@ -268,14 +292,7 @@ func TestSeparateMlowPayloadTypeIsHeard(t *testing.T) {
 	var pcm []float32
 	d.call.OnParticipantAudio(func(f ParticipantAudioFrame) { pcm = append(pcm, f.PCM...) })
 	for i := range 10 {
-		header := rtp.RtpHeader{
-			PayloadType: rtp.RtpPayloadTypeMlow, SequenceNumber: uint16(i + 1),
-			Timestamp: uint32(i * FrameSamples), Ssrc: voice.pipe.stream.Ssrc,
-		}
-		packet, err := voice.pipe.ProtectRTP(&header, voice.payload(t))
-		if err != nil {
-			t.Fatalf("protect: %v", err)
-		}
+		packet := voice.typedPacket(t, rtp.RtpPayloadTypeMlow, uint16(i+1), voice.payload(t))
 		if parsed, ok := rtp.ParseRtpHeader(packet); !ok || classifyMediaPayload(parsed) != mediaPayloadAudio {
 			t.Fatalf("payload type %d is not audio", parsed.PayloadType)
 		}
@@ -286,8 +303,69 @@ func TestSeparateMlowPayloadTypeIsHeard(t *testing.T) {
 	}
 }
 
-// Two members who send with redundancy (SplitRed: a copy of the last frame before the new
-// one, or the bare main marker) are both heard, each alone and in the mix.
+// A member's stream sounds the same whether its frames come bare (type 120) or in the RED
+// layer (type 121), with any number of redundant blocks, and the switch there and back
+// leaves no trace but in the log. A malformed RED payload is a silent frame.
+func TestRedPayloadTypeIsOneStream(t *testing.T) {
+	callKey := iota32()
+	self, peer := mediaTestJID("111111111111111", 14), mediaTestJID("222222222222222", 0)
+	voice := newParticipantVoice(t, callKey, self, peer, 440)
+	var log bytes.Buffer
+	registry, err := newParticipantReceiveRegistry("CID", callKey, self.String(), peer.String(), nil,
+		WithLogger(zerolog.New(&log).Level(zerolog.DebugLevel)), WithJIDFormatter(func(types.JID) string { return "someone" }))
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	log.Reset()
+	seq := uint16(0)
+	decode := func(payloadType uint8, payload []byte) []float32 {
+		t.Helper()
+		seq++
+		audio, ok := registry.DecodeAudio(voice.typedPacket(t, payloadType, seq, payload))
+		if !ok {
+			t.Fatal("authenticated packet was rejected")
+		}
+		return audio.PCM
+	}
+	const bare, red = rtp.RtpPayloadTypeOpus, rtp.RtpPayloadTypeMlowRed
+	ref := mlow.NewMlowDecoder()
+	var frames [][]byte
+	for i, blocks := range []int{-1, -1, 0, 1, 2, 3, 2, 0, -1, -1} {
+		frame := voice.payload(t)
+		payloadType, payload := bare, frame
+		if blocks >= 0 {
+			payloadType, payload = red, redPayload(frame, frames[max(0, i-blocks):]...)
+		}
+		frames = append(frames, frame)
+		if got, want := decode(payloadType, payload), ref.Decode(frame); len(want) != FrameSamples || !slices.Equal(got, want) {
+			t.Fatalf("frame %d with %d redundant blocks: %d samples, unlike the bare frame's", i, blocks, len(got))
+		}
+	}
+	if n := strings.Count(log.String(), "payload type changed"); n != 3 || strings.Count(log.String(), "\n") != n ||
+		!strings.Contains(log.String(), `"from":120,"to":121,"first_byte":"00"`) || strings.Contains(log.String(), "222222222222222") {
+		t.Errorf("want the type's first value and two changes logged, without a number:\n%s", &log)
+	}
+
+	// Several frames in one container (0x92) inside the RED layer.
+	a, b := voice.payload(t), voice.payload(t)
+	container := slices.Concat([]byte{0x92, 2, byte(len(a))}, a, b)
+	want := append(ref.Decode(a), ref.Decode(b)...)
+	if got := decode(red, redPayload(container, frames[len(frames)-1])); !slices.Equal(got, want) {
+		t.Errorf("container in the RED layer: %d samples, want %d", len(got), len(want))
+	}
+	for _, payload := range [][]byte{{0x86}, {0x86, 200, 0x00, 0x50, 1, 2}, {0x86, 2, 0x00, 1, 2}} {
+		if got := decode(red, payload); !slices.Equal(got, make([]float32, FrameSamples)) {
+			t.Errorf("malformed RED payload % x: %d samples, want a silent frame", payload, len(got))
+		}
+	}
+	frame := voice.payload(t)
+	if !slices.Equal(decode(red, redPayload(frame)), ref.Decode(frame)) {
+		t.Error("malformed payloads changed the stream after them")
+	}
+}
+
+// Two members who send in the RED layer (a copy of the last frame before the new one, or
+// the bare main marker) are both heard, each alone and in the mix.
 func TestTwoRedundantSendersAreHeard(t *testing.T) {
 	const peerHz, addedHz = 440.0, 1000.0
 	callKey := iota32()
@@ -303,20 +381,13 @@ func TestTwoRedundantSendersAreHeard(t *testing.T) {
 
 	peerVoice := newParticipantVoice(t, callKey, self, peer, peerHz)
 	addedVoice := newParticipantVoice(t, callKey, self, added, addedHz)
-	send := func(v *participantVoice, payload []byte) {
-		packet, err := v.pipe.ProtectAudio(payload)
-		if err != nil {
-			t.Fatalf("protect: %v", err)
-		}
-		d.receive(t, packet)
-	}
 	var mixed []float32
 	last := peerVoice.payload(t)
-	for range 20 {
+	for seq := range uint16(20) {
 		main := peerVoice.payload(t)
-		send(peerVoice, slices.Concat([]byte{0x81, byte(len(last)), 0x00}, last, main))
+		d.receive(t, peerVoice.typedPacket(t, rtp.RtpPayloadTypeMlowRed, seq, redPayload(main, last)))
 		last = main
-		send(addedVoice, append([]byte{0x00}, addedVoice.payload(t)...))
+		d.receive(t, addedVoice.typedPacket(t, rtp.RtpPayloadTypeMlowRed, seq, redPayload(addedVoice.payload(t))))
 		for {
 			chunk, ok := d.mixer.MixChunk()
 			if !ok {

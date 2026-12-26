@@ -5,7 +5,7 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// MLow top-level decoder: RED strip → TOC routing → active-frame decode (3 chained
+// MLow top-level decoder: container split → TOC routing → active-frame decode (3 chained
 // 20 ms internal frames: LSF → pulses → pitch/gains → reconstruct → CELP synthesis)
 // → per-packet harmonic postfilter → 60 ms PCM. Cross-frame predictor and synthesis
 // history persist across calls (the stream is continuous).
@@ -31,8 +31,7 @@ func newSmplDecoderState() *SmplDecoderState {
 // MlowDecoder is a stateful pure-Go MLow decoder.
 type MlowDecoder struct {
 	state    *SmplDecoderState
-	redSeen  bool   // a SplitRed payload has been logged
-	silenced uint32 // frames warnSilenced has counted
+	silenced uint32 // frames noteSilence has counted
 	log      zerolog.Logger
 }
 
@@ -49,6 +48,7 @@ func (d *MlowDecoder) Reset() {
 }
 
 // Decode decodes one RTP MLow payload into a 60 ms (960-sample) PCM frame, float in [-1, 1].
+// The RED layer of payload type rtp.RtpPayloadTypeMlowRed is off already (SplitRedMain).
 func (d *MlowDecoder) Decode(payload []byte) []float32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/decoder.rs#L54-L72
 	// SplitRed multi-frame container (0x92 <count>), seen in video calls with DTX on:
@@ -68,7 +68,7 @@ func (d *MlowDecoder) Decode(payload []byte) []float32 {
 		return out
 	}
 	d.log.Trace().Int("payload_bytes", len(payload)).Msg("decode packet")
-	return d.decodeFrame(d.stripRed(payload))
+	return d.decodeFrame(payload)
 }
 
 // maxPauseBytes bounds a pause that carries comfort noise: WhatsApp's own are 5 to 8
@@ -82,48 +82,12 @@ func isPause(frame []byte, toc SmplTOC) bool {
 	return !toc.Active && (len(frame) == 1 || comfortNoise) || rtp.IsOpusDtxPayload(frame)
 }
 
-// isWireFrame reports whether p reads as one bare frame in a form WhatsApp sends: 60 ms at
-// 16 kHz, whatever the SID bit says, or a pause.
-func isWireFrame(p []byte) bool {
-	if len(p) == 0 {
-		return false
+// noteSilence counts a frame that becomes silence without being a pause, and logs the
+// first and every hundredth: a stream this decoder cannot read is not just quiet.
+func (d *MlowDecoder) noteSilence(frame []byte, toc SmplTOC) {
+	if isPause(frame, toc) {
+		return
 	}
-	toc := ParseSmplTOC(p[0])
-	return !toc.StdOpus && toc.SampleRate == 16000 && toc.FrameMs == 60 || isPause(p, toc)
-}
-
-// stripRed returns the frame to decode: the main frame of a SplitRed payload (red.go),
-// else the payload itself. The redundant blocks are copies of earlier frames, not played.
-//
-// Nothing announces the RED layer, and its header bytes are valid TOCs too, so the payload
-// decides, and a bare frame comes first: a payload is SplitRed only if it is no wire frame
-// itself, its header run and sizes fit, the main marker is 0x00 and the main frame is a
-// wire frame. So 0x90-0x97 always begin a bare frame, although they could be time codes 16
-// to 23. A payload that is no wire frame would be silence anyway: a wrong guess loses nothing.
-func (d *MlowDecoder) stripRed(payload []byte) []byte {
-	if len(payload) == 0 || isWireFrame(payload) {
-		return payload
-	}
-	frames, err := DepackSplitRed(payload, d.log)
-	if err != nil {
-		return payload
-	}
-	main := frames[len(frames)-1] // the main (current) frame is last
-	if main.TimeCode != 0 || !isWireFrame(main.Data) {
-		return payload
-	}
-	if !d.redSeen {
-		d.redSeen = true
-		d.log.Debug().Hex("first_byte", payload[:1]).Int("payload_bytes", len(payload)).
-			Int("redundant_blocks", len(frames)-1).Hex("main_toc", main.Data[:1]).
-			Int("main_bytes", len(main.Data)).Msg("decode: payloads carry SplitRed redundancy")
-	}
-	return main.Data
-}
-
-// warnSilenced counts a frame that becomes silence without being a pause, and logs the
-// first and every hundredth.
-func (d *MlowDecoder) warnSilenced(frame []byte, toc SmplTOC) {
 	d.silenced++
 	if d.silenced%100 != 1 {
 		return
@@ -133,6 +97,7 @@ func (d *MlowDecoder) warnSilenced(frame []byte, toc SmplTOC) {
 		Hex("first_byte", frame[:min(1, len(frame))]).
 		Int("frame_bytes", len(frame)).
 		Bool("std_opus", toc.StdOpus).
+		Bool("sid", toc.SID).
 		Bool("active", toc.Active).
 		Int("sample_rate", toc.SampleRate).
 		Bool("low_rate", toc.Flag2).
@@ -178,7 +143,7 @@ func splitContainer(p []byte) ([][]byte, bool) {
 func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/decoder.rs#L74-L99
 	if len(frame) == 0 {
-		d.warnSilenced(frame, SmplTOC{})
+		d.noteSilence(frame, SmplTOC{})
 		return make([]float32, opusFrameSamps)
 	}
 	toc := ParseSmplTOC(frame[0], d.log)
@@ -192,16 +157,13 @@ func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 		Bool("std_opus", toc.StdOpus).Bool("sid", toc.SID).Bool("active", toc.Active).
 		Bool("voiced", toc.Voiced).Int("frame_ms", toc.FrameMs).Int("sample_rate", toc.SampleRate).
 		Int("out_len", outLen).Msg("decode frame")
-	// The SID bit alone is no silence: with DTX on, the sender sets it on speech too (0x92).
-	decodable := !toc.StdOpus && toc.Active && toc.SampleRate == 16000 && toc.FrameMs == 60
-	if !decodable {
-		if !isPause(frame, toc) {
-			d.warnSilenced(frame, toc)
-		}
-		if toc.Active {
-			outLen = opusFrameSamps
-		}
+	if toc.StdOpus || toc.SID || !toc.Active {
+		d.noteSilence(frame, toc)
 		return make([]float32, outLen)
+	}
+	if toc.SampleRate != 16000 || toc.FrameMs != 60 {
+		d.noteSilence(frame, toc)
+		return make([]float32, opusFrameSamps)
 	}
 	return d.decodeActiveFrame(frame, outLen)
 }

@@ -210,7 +210,7 @@ var jidFormattedSites = map[string]int{
 	"engine_group_control.go distributeRequestedGroupEpoch: e.c.names.jid(recipient)": 1,
 	"engine_media.go runMedia: e.c.names.text(selfLID)":                               1,
 	"engine_media.go runMedia: e.c.names.text(peerLID)":                               1,
-	"group_media_receive.go newReceiver: r.names.text(participantID)":                 1,
+	"group_media_receive.go newReceiver: r.names.text(participantID)":                 2,
 	"group_media_receive.go prepareGroupUpdateLocked: r.names.text(participantID)":    1,
 	"group_media_receive.go DecodeAudio: r.names.text(receiver.participantID)":        1,
 	"session.go NewOutgoingSession: s.names.jid(peerJID)":                             1,

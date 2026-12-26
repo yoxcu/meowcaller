@@ -64,6 +64,11 @@ type participantAudioReceiver struct {
 	// auxiliaryROC is the ROC state of the streams read only for the audio they carry.
 	auxiliaryROC map[uint32]*srtp.RecvRocTracker
 	heard        sequenceWindow
+	log          zerolog.Logger
+	// audioType is the payload type of the last audio packet, 0 before the first;
+	// typeChanges counts its changes.
+	audioType   uint8
+	typeChanges int
 }
 
 // sequenceWindow knows which of the newest 64 sequence numbers of a stream were taken.
@@ -262,6 +267,7 @@ func (r *participantReceiveRegistry) newReceiver(userJID, deviceJID types.JID, p
 		videoSSRC: videoSSRC, appDataSSRC: appDataSSRC,
 		pipe: pipe, videoPipe: videoPipe, appDataPipe: appDataPipe,
 		srtcp: srtcpReceiver, decoder: r.decoderFactory(),
+		log: r.log.With().Str("participant_id", r.names.text(participantID)).Logger(),
 	}, nil
 }
 
@@ -1000,6 +1006,28 @@ func (r *participantAudioReceiver) decodeAudio(header rtp.RtpHeader, payload []b
 		UserJID:       r.userJID, DeviceJID: r.deviceJID,
 		PID: r.pid, HasPID: r.hasPID, SSRC: header.Ssrc, PayloadType: header.PayloadType,
 		Sequence: header.SequenceNumber, Timestamp: header.Timestamp, Marker: header.Marker,
-		PCM: r.decoder.Decode(payload),
+		PCM: r.decoder.Decode(r.mlowPayload(header.PayloadType, payload)),
 	}
+}
+
+// mlowPayload is payload without the RED layer, which its payload type alone announces: a
+// phone may switch the type within a call, on one continuous stream. A malformed RED
+// payload is nil, a lost frame to the decoder. The first changes of the type are logged.
+func (r *participantAudioReceiver) mlowPayload(payloadType uint8, payload []byte) []byte {
+	if payloadType != r.audioType {
+		if r.typeChanges++; r.typeChanges <= 20 {
+			r.log.Debug().Uint8("from", r.audioType).Uint8("to", payloadType).
+				Hex("first_byte", payload[:min(1, len(payload))]).Int("payload_bytes", len(payload)).
+				Msg("participant audio payload type changed")
+		}
+		r.audioType = payloadType
+	}
+	if payloadType != rtp.RtpPayloadTypeMlowRed {
+		return payload
+	}
+	main, err := mlow.SplitRedMain(payload)
+	if err != nil {
+		r.log.Debug().Err(err).Int("payload_bytes", len(payload)).Msg("malformed RED audio payload, emitting silence")
+	}
+	return main
 }

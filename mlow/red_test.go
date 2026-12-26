@@ -44,3 +44,26 @@ func TestDepackSplitRed(t *testing.T) {
 		t.Errorf("bare frame should be rejected")
 	}
 }
+
+// The main frame is the last one, whatever is before it; a payload cut inside its headers,
+// its redundant blocks or before its main frame has none.
+func TestSplitRedMain(t *testing.T) {
+	main := []byte{0x50, 0x11, 0x22, 0x33}
+	for _, head := range [][]byte{
+		{0x00},
+		{0x86, 2, 0x00, 1, 2},
+		{0x8c, 1, 0x86, 2, 0x00, 1, 2, 3},
+		{0x92, 2, 0x86, 0, 0x00, 1, 2}, // a time code that reads as a container
+		{0xc0, 1, 0x00, 1},             // and one that reads as standard Opus
+	} {
+		if got, err := SplitRedMain(append(bytes.Clone(head), main...)); err != nil || !bytes.Equal(got, main) {
+			t.Errorf("% x: main frame % x, %v", head, got, err)
+		}
+		if got, err := SplitRedMain(head); err == nil {
+			t.Errorf("% x without a main frame: % x", head, got)
+		}
+	}
+	if _, err := SplitRedMain(nil); !errors.Is(err, ErrPktSizeZero) {
+		t.Errorf("empty payload: %v", err)
+	}
+}

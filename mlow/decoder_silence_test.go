@@ -31,20 +31,6 @@ func toneFrames(t *testing.T, n int) [][]byte {
 	return frames
 }
 
-// wrapRed builds a SplitRed payload: a header per redundant block, the main marker, the
-// blocks, the main frame.
-func wrapRed(main []byte, redundant ...[]byte) []byte {
-	var p []byte
-	for i, r := range redundant {
-		p = append(p, 0x80|byte(len(redundant)-i), byte(len(r)))
-	}
-	p = append(p, 0x00)
-	for _, r := range redundant {
-		p = append(p, r...)
-	}
-	return append(p, main...)
-}
-
 func energy(pcm []float32) (e float64) {
 	for _, v := range pcm {
 		e += float64(v) * float64(v)
@@ -54,49 +40,8 @@ func energy(pcm []float32) (e float64) {
 
 func warnings(log string) int { return strings.Count(log, `"level":"warn"`) }
 
-// A SplitRed payload plays its main frame, sample for sample as the bare frame would, and
-// the log says once that redundancy is there.
-func TestDecodePlaysSplitRedMainFrame(t *testing.T) {
-	frames := toneFrames(t, 10)
-	for _, blocks := range []int{0, 1, 2} {
-		var log bytes.Buffer
-		bare, red := NewMlowDecoder(), NewMlowDecoder(WithLogger(zerolog.New(&log).Level(zerolog.DebugLevel)))
-		for f, frame := range frames {
-			want, got := bare.Decode(frame), red.Decode(wrapRed(frame, frames[max(0, f-blocks):f]...))
-			if !slices.Equal(got, want) {
-				t.Fatalf("%d redundant blocks, frame %d: %d samples with energy %.3f, bare %d with %.3f",
-					blocks, f, len(got), energy(got), len(want), energy(want))
-			}
-			if f > 0 && energy(got) < 10 {
-				t.Fatalf("frame %d is silent", f)
-			}
-		}
-		if n := strings.Count(log.String(), "SplitRed"); n != 1 || warnings(log.String()) != 0 {
-			t.Errorf("%d redundant blocks: redundancy logged %d times:\n%s", blocks, n, &log)
-		}
-	}
-}
-
-// A pause behind redundant speech is a pause, and no reason to warn.
-func TestDecodeSplitRedPauseStaysSilent(t *testing.T) {
-	speech := toneFrames(t, 2)[1]
-	var log bytes.Buffer
-	dec := NewMlowDecoder(WithLogger(zerolog.New(&log).Level(zerolog.DebugLevel)))
-	for _, c := range []struct {
-		pause   []byte
-		samples int
-	}{{[]byte{0x90, 0xb8, 0x14, 0x14, 0xc4}, opusFrameSamps}, {[]byte{0x90}, opusFrameSamps}, {[]byte{0x00}, 160}} {
-		if pcm := dec.Decode(wrapRed(c.pause, speech)); len(pcm) != c.samples || energy(pcm) != 0 {
-			t.Errorf("pause % x: %d samples, energy %.3f", c.pause, len(pcm), energy(pcm))
-		}
-	}
-	if warnings(log.String()) != 0 {
-		t.Errorf("a pause was reported:\n%s", &log)
-	}
-}
-
-// WhatsApp's captured bare frames are not taken for SplitRed: speech decodes from the whole
-// payload, pauses are silence of their TOC's length, and nothing is reported.
+// WhatsApp's captured bare frames: speech decodes from the whole payload, pauses are silence
+// of their TOC's length, and nothing is reported.
 func TestDecodeKeepsCapturedBareFrames(t *testing.T) {
 	var captured []string
 	loadJSON(t, "inbound_capture_frames.json", &captured)
@@ -125,32 +70,6 @@ func TestDecodeKeepsCapturedBareFrames(t *testing.T) {
 	}
 }
 
-// The SID bit on an active frame changes nothing: with DTX on it is set on speech too.
-func TestDecodeActiveFrameWithSIDBit(t *testing.T) {
-	var captured []string
-	loadJSON(t, "inbound_capture_frames.json", &captured)
-	plain, sid := NewMlowDecoder(), NewMlowDecoder()
-	n := 0
-	for i, h := range captured {
-		frame, err := hex.DecodeString(h)
-		if err != nil {
-			t.Fatalf("frame %d: %v", i, err)
-		}
-		if frame[0] != 0x12 { // 0x50 with bit 7 is a standard Opus TOC
-			continue
-		}
-		n++
-		want := plain.Decode(frame)
-		frame[0] |= 0x80
-		if got := sid.Decode(frame); !slices.Equal(got, want) || energy(got) == 0 {
-			t.Fatalf("frame %d: energy %.6f with the SID bit, %.6f without", i, energy(got), energy(want))
-		}
-	}
-	if n == 0 {
-		t.Fatal("no 0x12 frames in the capture")
-	}
-}
-
 func TestDecodeDtxIsSilentAndNotReported(t *testing.T) {
 	var log bytes.Buffer
 	dec := NewMlowDecoder(WithLogger(zerolog.New(&log).Level(zerolog.DebugLevel)))
@@ -172,9 +91,9 @@ func TestDecodeReportsUnknownSilence(t *testing.T) {
 	secret := []byte{0xde, 0xad, 0xbe, 0xef}
 	for name, p := range map[string][]byte{
 		"empty":                    {},
-		"SplitRed, no known main":  append([]byte{0x83, 0x02, 0x00, 1, 2, 0x48}, bytes.Repeat(secret, 8)...),
-		"SplitRed, cut":            append([]byte{0x83, 0xff}, bytes.Repeat(secret, 8)...),
-		"non-zero main marker":     append([]byte{0x01, 0x50}, bytes.Repeat(secret, 8)...),
+		"RED header":               append([]byte{0x86, 0x02, 0x00, 1, 2, 0x50}, bytes.Repeat(secret, 8)...),
+		"RED main marker":          append([]byte{0x00, 0x50}, bytes.Repeat(secret, 8)...),
+		"no valid container":       append([]byte{0x92, 0x01}, bytes.Repeat(secret, 8)...),
 		"long inactive 60 ms":      append([]byte{0x90}, bytes.Repeat(secret, 8)...),
 		"standard Opus":            append([]byte{0xf8}, bytes.Repeat(secret, 8)...),
 		"active at another length": append([]byte{0x48}, bytes.Repeat(secret, 8)...),
@@ -209,7 +128,7 @@ func TestDecodeArbitraryPayloadsDoesNotPanic(t *testing.T) {
 			t.Fatalf("no samples for a %d-byte payload", len(p))
 		}
 	}
-	for _, whole := range [][]byte{wrapRed(frames[2]), wrapRed(frames[2], frames[1]), wrapRed(frames[2], frames[0], frames[1])} {
+	for _, whole := range [][]byte{frames[2], slices.Concat([]byte{0x92, 2, byte(len(frames[1]))}, frames[1], frames[2])} {
 		for n := range len(whole) + 1 {
 			decode(whole[:n])
 		}

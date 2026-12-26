@@ -20,8 +20,12 @@ import (
 // payload, neither encrypted nor tagged.
 func (v *participantVoice) plainAudio(t *testing.T, seq uint16, ssrc uint32) []byte {
 	t.Helper()
-	header := rtp.RtpHeader{PayloadType: 120, SequenceNumber: seq, Timestamp: uint32(seq) * FrameSamples, Ssrc: ssrc}
-	return append(rtp.EncodeRtpHeader(&header), v.payload(t)...)
+	return carriedAudio(rtp.RtpPayloadTypeOpus, seq, ssrc, v.payload(t))
+}
+
+func carriedAudio(payloadType uint8, seq uint16, ssrc uint32, payload []byte) []byte {
+	header := rtp.RtpHeader{PayloadType: payloadType, SequenceNumber: seq, Timestamp: uint32(seq) * FrameSamples, Ssrc: ssrc}
+	return append(rtp.EncodeRtpHeader(&header), payload...)
 }
 
 // carrier is one packet of sender's stream in slot with audio behind media.
@@ -92,7 +96,9 @@ func TestAudioCarriedByOtherPackets(t *testing.T) {
 	first := voice.plainAudio(t, 10, ssrcOf(added))
 	for i, seq := range []uint16{10, 11, 12, 13} {
 		audio := first
-		if i > 0 {
+		if i > 1 { // in the RED layer
+			audio = carriedAudio(rtp.RtpPayloadTypeMlowRed, seq, ssrcOf(added), redPayload(voice.payload(t)))
+		} else if i > 0 {
 			audio = voice.plainAudio(t, seq, ssrcOf(added))
 		}
 		var got *decodedParticipantAudio
@@ -105,6 +111,9 @@ func TestAudioCarriedByOtherPackets(t *testing.T) {
 			t.Fatalf("carried audio %d = %+v", seq, got)
 		}
 		pcm = append(pcm, got.PCM...)
+	}
+	if len(pcm) != 4*FrameSamples {
+		t.Fatalf("%d samples for 4 carried packets", len(pcm))
 	}
 	if level := toneLevel(pcm[FrameSamples:], 1000); level < 0.2 {
 		t.Errorf("carried voice has its tone at %.3f", level)

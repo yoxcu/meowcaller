@@ -7,9 +7,11 @@ import (
 )
 
 // MLow RED ("SplitRed") depacketization — the outermost wire layer of a WhatsApp
-// MLow RTP audio payload (WASM func 3819). OPTIONAL: without redundancy the RTP payload
-// is a single bare MLow frame, whose first byte can look like a RED header; the decoder's
-// stripRed tells the two apart.
+// MLow RTP audio payload (WASM func 3819). The RTP payload type alone says that it is
+// there: every payload of rtp.RtpPayloadTypeMlowRed has it, also one without redundant
+// blocks (0x00 and the frame), and no other has. A bare frame can parse as RED too, so
+// this MUST NOT run on the other types.
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/73e1586b138471de47c07b438a778d225309a26a/wacore/src/voip/mlow/red.rs#L1-L19
 
 // MlowFrame is one frame extracted from a SplitRed payload: raw MLow frame bytes
 // (TOC + body) plus RED metadata. Data is a subslice of the input payload (no copy).
@@ -27,7 +29,7 @@ var (
 )
 
 // DepackSplitRed parses a SplitRed RED packet into its frames (redundant blocks in
-// header order, then the main frame last). A bare frame can parse too: see stripRed.
+// header order, then the main frame last). Only for payload type rtp.RtpPayloadTypeMlowRed.
 func DepackSplitRed(p []byte, log ...zerolog.Logger) ([]MlowFrame, error) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/red.rs#L32-L95
 	lg := pickLog(log)
@@ -80,4 +82,14 @@ func DepackSplitRed(p []byte, log ...zerolog.Logger) ([]MlowFrame, error) {
 	frames = append(frames, MlowFrame{Data: p[cur : cur+mainSize], TimeCode: mainCode, IsMain: true})
 	lg.Trace().Int("redundant_blocks", len(red)).Int("main_bytes", mainSize).Int("total_frames", len(frames)).Msg("red depack: done")
 	return frames, nil
+}
+
+// SplitRedMain returns the main (current) frame of a SplitRed payload. The redundant blocks
+// are copies of earlier frames, not to be played again.
+func SplitRedMain(p []byte) ([]byte, error) {
+	frames, err := DepackSplitRed(p)
+	if err != nil {
+		return nil, err
+	}
+	return frames[len(frames)-1].Data, nil
 }
