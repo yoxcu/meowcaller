@@ -285,3 +285,65 @@ func TestSeparateMlowPayloadTypeIsHeard(t *testing.T) {
 		t.Errorf("tone level %.4f, want the member's voice", level)
 	}
 }
+
+// Two members who send with redundancy (SplitRed: a copy of the last frame before the new
+// one, or the bare main marker) are both heard, each alone and in the mix.
+func TestTwoRedundantSendersAreHeard(t *testing.T) {
+	const peerHz, addedHz = 440.0, 1000.0
+	callKey := iota32()
+	self, peer := mediaTestJID("111111111111111", 14), mediaTestJID("222222222222222", 0)
+	added, pending := mediaTestJID("333333333333333", 43), mediaTestJID("444444444444444", 63)
+	d := newAudioDelivery(t, callKey, self, peer)
+	if err := d.registry.ApplyGroupUpdate(mediaTestGroupUpdate(self, peer, added, pending, 16, true)); err != nil {
+		t.Fatalf("apply group update: %v", err)
+	}
+	d.mixing.Store(shouldStartParticipantMixing(d.registry.ActiveParticipantIDs()))
+	heard := map[types.JID][]float32{}
+	d.call.OnParticipantAudio(func(f ParticipantAudioFrame) { heard[f.Device] = append(heard[f.Device], f.PCM...) })
+
+	peerVoice := newParticipantVoice(t, callKey, self, peer, peerHz)
+	addedVoice := newParticipantVoice(t, callKey, self, added, addedHz)
+	send := func(v *participantVoice, payload []byte) {
+		packet, err := v.pipe.ProtectAudio(payload)
+		if err != nil {
+			t.Fatalf("protect: %v", err)
+		}
+		d.receive(t, packet)
+	}
+	var mixed []float32
+	last := peerVoice.payload(t)
+	for range 20 {
+		main := peerVoice.payload(t)
+		send(peerVoice, slices.Concat([]byte{0x81, byte(len(last)), 0x00}, last, main))
+		last = main
+		send(addedVoice, append([]byte{0x00}, addedVoice.payload(t)...))
+		for {
+			chunk, ok := d.mixer.MixChunk()
+			if !ok {
+				break
+			}
+			mixed = append(mixed, chunk...)
+		}
+	}
+	for _, m := range []struct {
+		jid        types.JID
+		own, other float64
+	}{{peer, peerHz, addedHz}, {added, addedHz, peerHz}} {
+		pcm := heard[m.jid]
+		if len(pcm) != 20*FrameSamples {
+			t.Errorf("%s: %d samples for 20 packets, want %d", m.jid, len(pcm), 20*FrameSamples)
+			continue
+		}
+		pcm = pcm[10*FrameSamples : 14*FrameSamples]
+		if own, foreign := toneLevel(pcm, m.own), toneLevel(pcm, m.other); own < 0.2 || foreign > own/20 {
+			t.Errorf("%s: own tone %.4f, the other member's %.4f", m.jid, own, foreign)
+		}
+	}
+	if len(mixed) < 14*FrameSamples {
+		t.Fatalf("%d samples mixed", len(mixed))
+	}
+	mixed = mixed[10*FrameSamples : 14*FrameSamples]
+	if a, b := toneLevel(mixed, peerHz), toneLevel(mixed, addedHz); a < 0.1 || b < 0.1 {
+		t.Errorf("mix has tones %.4f and %.4f, want both", a, b)
+	}
+}

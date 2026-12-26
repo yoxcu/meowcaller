@@ -7,9 +7,9 @@ import (
 )
 
 // MLow RED ("SplitRed") depacketization — the outermost wire layer of a WhatsApp
-// MLow RTP audio payload (WASM func 3819). OPTIONAL: applied only when the call
-// negotiated redundancy > 0; otherwise the RTP payload is a single bare MLow frame
-// and this MUST NOT run (a bare frame's high-bit-set first byte would misparse).
+// MLow RTP audio payload (WASM func 3819). OPTIONAL: without redundancy the RTP payload
+// is a single bare MLow frame, whose first byte can look like a RED header; the decoder's
+// stripRed tells the two apart.
 
 // MlowFrame is one frame extracted from a SplitRed payload: raw MLow frame bytes
 // (TOC + body) plus RED metadata. Data is a subslice of the input payload (no copy).
@@ -27,7 +27,7 @@ var (
 )
 
 // DepackSplitRed parses a SplitRed RED packet into its frames (redundant blocks in
-// header order, then the main frame last). Only call when RED was negotiated.
+// header order, then the main frame last). A bare frame can parse too: see stripRed.
 func DepackSplitRed(p []byte, log ...zerolog.Logger) ([]MlowFrame, error) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/red.rs#L32-L95
 	lg := pickLog(log)
