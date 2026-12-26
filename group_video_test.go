@@ -263,6 +263,30 @@ func TestVideoReportsWithoutOurCamera(t *testing.T) {
 	}
 }
 
+// A 1:1 call stays without them also after its roster, which makes it a group call by name only.
+func TestNoVideoReportsInDirectCall(t *testing.T) {
+	gt := newGroupVideoTest(t)
+	gt.eng.mu.Lock()
+	gt.eng.calls["CID"].group = false
+	gt.eng.mu.Unlock()
+	gt.members(3, gt.member)
+	if gt.eng.multiParty("CID") {
+		t.Fatal("the call has more than one member")
+	}
+	for range 5 { // two ticks, as above
+		gt.receive(gt.a.picture(97, true)...)
+		_, control := gt.sent(700 * time.Millisecond)
+		for _, plain := range control {
+			if from, _ := rtp.ParseRtcpSenderSsrc(plain); from == gt.ours {
+				t.Fatalf("a packet of type %d from our camera, which is off", plain[1])
+			}
+		}
+	}
+	if gt.shown()[gt.a.device] != 5 {
+		t.Error("the peer's camera did not arrive")
+	}
+}
+
 // One member's key frame request reaches our source and stops nothing: the others can
 // decode what comes until the IDR.
 func TestMemberPLIKeepsOurVideo(t *testing.T) {

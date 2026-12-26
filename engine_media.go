@@ -806,10 +806,10 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				}
 				videoStats := txVideoPipe.SenderStats()
 				// In a group call whoever sends us video gets our reports also while we send none.
-				// A 1:1 call's stay as they were: only with our own video.
+				// A 1:1 call's stay as they were, also once a roster came: only with our own video.
 				// Source of truth: https://github.com/oxidezap/whatsapp-rust/pull/2402
 				videoReports := videoReception.Reports(nowMs)
-				if videoStats.PacketsSent > 0 || groupMode.Load() && len(videoReports) > 0 {
+				if videoStats.PacketsSent > 0 || len(videoReports) > 0 && e.multiParty(callID) {
 					sender := &videoStats
 					if videoStats.PacketsSent == 0 {
 						sender = nil
