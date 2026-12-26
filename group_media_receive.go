@@ -157,6 +157,7 @@ type participantReceiveRegistry struct {
 	log              zerolog.Logger
 	names            jidNames
 	carriedUnread    sync.Once
+	audience         func() // onAudience's; nil: none
 }
 
 func newParticipantReceiveRegistry(
@@ -509,6 +510,9 @@ func (r *participantReceiveRegistry) commitGroupUpdateLocked(prepared *preparedP
 			r.hasEpoch = true
 		}
 	}
+	if len(prepared.newReceivers) > 0 || prepared.replaceInstalledEpoch {
+		r.audienceChangedLocked()
+	}
 	for _, transactionID := range prepared.consumedPendingTransactions {
 		clear(r.pendingEpochs[transactionID])
 		delete(r.pendingEpochs, transactionID)
@@ -675,7 +679,22 @@ func (r *participantReceiveRegistry) applyGroupRawEpochLocked(transactionID uint
 		rawKey:        bytes.Clone(rawKey),
 	}
 	r.hasEpoch = true
+	r.audienceChangedLocked()
 	return nil
+}
+
+// onAudience makes changed run whenever a participant joins or a new key is installed, nil:
+// no more. It is called under the registry's lock.
+func (r *participantReceiveRegistry) onAudience(changed func()) {
+	r.mu.Lock()
+	r.audience = changed
+	r.mu.Unlock()
+}
+
+func (r *participantReceiveRegistry) audienceChangedLocked() {
+	if r.audience != nil {
+		r.audience()
+	}
 }
 
 func (r *participantReceiveRegistry) installGroupRawEpochLocked(rawKey []byte) error {
@@ -827,6 +846,29 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bo
 	media := receiver.unprotectedMedia(authenticatedHeader, payload)
 	media.Audio = audio
 	return media, true
+}
+
+// unreadable says why nothing can be read from the packets of header's stream, and whose it
+// is: pid is their number in the relay, 0 if the stream is nobody's we know, and stream its
+// index in rtp.WasmRelayStreamSlotWords, -1 then.
+func (r *participantReceiveRegistry) unreadable(header rtp.RtpHeader) (pid uint32, stream int, why string) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	stream = -1
+	if receiver := r.bySRTCPSSRC[header.Ssrc]; receiver != nil {
+		pid, stream = receiver.pid, slices.Index(receiver.streamSSRCs[:], header.Ssrc)
+	}
+	switch {
+	case classifyMediaPayload(header) != mediaPayloadVideo:
+		why = "unknown payload type"
+	case stream < 0:
+		why = "unknown stream"
+	case r.byVideoSSRC[header.Ssrc] == nil:
+		why = "not the camera's first stream"
+	default:
+		why = "authentication failed"
+	}
+	return pid, stream, why
 }
 
 // UnprotectAuxiliary returns the audio carried by a packet of a participant's stream that

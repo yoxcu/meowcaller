@@ -328,7 +328,7 @@ func TestParticipantReceiveRegistryAppliesSharedRawEpochToSRTCP(t *testing.T) {
 	if err = registry.attachSRTCPSender(audioRTCP); err != nil {
 		t.Fatalf("attach audio SRTCP sender: %v", err)
 	}
-	if _, err = audioRTCP.senderReport(rtp.RtcpSenderStats{}, 1, nil); err != nil {
+	if _, err = audioRTCP.senderReport(&rtp.RtcpSenderStats{}, 1, nil); err != nil {
 		t.Fatalf("send pre-epoch report: %v", err)
 	}
 
@@ -352,7 +352,7 @@ func TestParticipantReceiveRegistryAppliesSharedRawEpochToSRTCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("derive old self SRTCP keys: %v", err)
 	}
-	outbound, err := audioRTCP.senderReport(rtp.RtcpSenderStats{}, 2, nil)
+	outbound, err := audioRTCP.senderReport(&rtp.RtcpSenderStats{}, 2, nil)
 	if err != nil {
 		t.Fatalf("send post-epoch report: %v", err)
 	}
@@ -410,7 +410,7 @@ func TestParticipantReceiveRegistryAppliesSharedRawEpochToSRTCP(t *testing.T) {
 	if err = registry.attachSRTCPSender(lateVideoRTCP); err != nil {
 		t.Fatalf("attach late video SRTCP sender: %v", err)
 	}
-	latePacket, err := lateVideoRTCP.senderReport(rtp.RtcpSenderStats{}, 4, nil)
+	latePacket, err := lateVideoRTCP.senderReport(&rtp.RtcpSenderStats{}, 4, nil)
 	if err != nil {
 		t.Fatalf("send late-attached report: %v", err)
 	}
@@ -719,7 +719,7 @@ func TestParticipantReceiveRegistrySRTCPRekeyIsConcurrentSafe(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 200; i++ {
-			if _, reportErr := srtcpSender.senderReport(rtp.RtcpSenderStats{}, uint64(i), nil); reportErr != nil {
+			if _, reportErr := srtcpSender.senderReport(&rtp.RtcpSenderStats{}, uint64(i), nil); reportErr != nil {
 				errs <- reportErr
 				return
 			}

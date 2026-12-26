@@ -332,6 +332,22 @@ func TestWhatsappSenderReportCarriesReceptionState(t *testing.T) {
 	}
 }
 
+// Who has sent nothing reports with a Receiver Report: the same behind another head.
+func TestReceiverReportForms(t *testing.T) {
+	cname := BuildWhatsappRtcpCname([12]byte{1, 2, 3})
+	report := &RtcpReceptionReport{Ssrc: 0x33334444, FractionLost: 5}
+	sr := BuildSenderReportWithSdesAndReception(0x11112222, &RtcpSenderStats{}, 0, &cname, report, true)
+	rr := BuildSenderReportWithSdesAndReception(0x11112222, nil, 0, &cname, report, true)
+	if want := append([]byte{0x91, RtcpPtRr, 0, 13, 0x11, 0x11, 0x22, 0x22}, sr[28:]...); !bytes.Equal(rr, want) {
+		t.Errorf("1:1 receiver report = %x, want %x", rr, want)
+	}
+	sr = BuildGroupSenderReport(0x11112222, &RtcpSenderStats{}, 0, report, RTCPGroupReportExtension{1})
+	rr = BuildGroupSenderReport(0x11112222, nil, 0, report, RTCPGroupReportExtension{1})
+	if want := append([]byte{0x81, RtcpPtRr, 0, 9, 0x11, 0x11, 0x22, 0x22}, sr[28:]...); !bytes.Equal(rr, want) {
+		t.Errorf("group receiver report = %x, want %x", rr, want)
+	}
+}
+
 func TestGroupSenderReportMatchesAuthenticatedCapturePlaintext(t *testing.T) {
 	captured := mustHex(t, "81c8000e59754a60ee0e4948176163a50007d6ca000001310000bbe266fde7f100000000000000310000000000000000000000000000019000004650")
 	var sender [28]byte
@@ -343,16 +359,16 @@ func TestGroupSenderReportMatchesAuthenticatedCapturePlaintext(t *testing.T) {
 	var extension RTCPGroupReportExtension
 	copy(extension[:], captured[52:60])
 
-	got := buildGroupSenderReportFromSenderSection(sender, report, extension)
+	got := buildGroupSenderReportFromSenderSection(sender[:], report, extension)
 	if !bytes.Equal(got, captured) {
 		t.Fatalf("group sender report = %x, want authenticated capture %x", got, captured)
 	}
 }
 
-func TestGroupSenderReportTreatsNilStatsAsZero(t *testing.T) {
+func TestGroupSenderReportWithZeroStats(t *testing.T) {
 	report := &RtcpReceptionReport{Ssrc: 0x66fde7f1}
 
-	got := BuildGroupSenderReport(0x59754a60, nil, 0, report, RTCPGroupReportExtension{})
+	got := BuildGroupSenderReport(0x59754a60, &RtcpSenderStats{}, 0, report, RTCPGroupReportExtension{})
 
 	if len(got) != 60 {
 		t.Fatalf("group sender report length = %d, want 60", len(got))

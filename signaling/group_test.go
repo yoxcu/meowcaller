@@ -65,7 +65,14 @@ func TestActiveGroupInviteResponsesUseCallScope(t *testing.T) {
 		t.Fatalf("preaccept children = %v", got)
 	}
 
-	accept, err := BuildActiveGroupAccept("CID", creator, "ACCEPT")
+	accept, err := BuildActiveGroupAccept("CID", creator, "ACCEPT", true)
+	if err != nil {
+		t.Fatalf("BuildActiveGroupAccept(video): %v", err)
+	}
+	if got := childTags(t, accept); !eqTags(got, []string{"audio", "video", "net", "encopt"}) {
+		t.Fatalf("video accept children = %v", got)
+	}
+	accept, err = BuildActiveGroupAccept("CID", creator, "ACCEPT", false)
 	if err != nil {
 		t.Fatalf("BuildActiveGroupAccept: %v", err)
 	}

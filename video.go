@@ -44,6 +44,9 @@ func (f VideoSinkFunc) Close() error { return nil }
 // VideoState is the peer's video state from a mid-call <video> stanza, delivered to
 // Call.OnVideoState.
 type VideoState struct {
+	// Sender is the device that sent the stanza, a member's in a group call; empty when the
+	// stanza names none, as one that comes from the call itself (<call-id>@call).
+	Sender types.JID
 	// Active reports the peer's camera is on (state == 1).
 	Active bool
 	// Upgrade reports a mid-call audio→video upgrade (state == 11).

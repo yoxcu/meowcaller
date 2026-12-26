@@ -33,11 +33,15 @@ const (
 	groupRegistryInstallBackoff     = 5 * time.Millisecond
 	videoPLIInterval                = 300 * time.Millisecond
 	relayConnectTimeout             = 12 * time.Second
+	// audienceSettle is how long after a member joined, or after a new key, our source is
+	// asked for a key frame: by then their devices have the key too.
+	audienceSettle = 400 * time.Millisecond
 )
 
 type videoReceiveState struct {
 	assembler   rtp.H264AccessUnitAssembler
 	orientation int
+	wait        keyframeWait
 }
 
 // maybeStartMedia launches the media loop for callID once both the callKey and the relay
@@ -648,13 +652,18 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		e.mu.Unlock()
 	}()
 
-	// requestOurKeyframe holds our video for a fresh IDR and asks its source for one.
-	requestOurKeyframe := func() {
-		vsender.requestKeyframe()
-		if call != nil {
+	askForKeyframe := func() {
+		if call != nil && ctx.Err() == nil {
 			call.requestVideoKeyframe()
 		}
 	}
+	// Who is new, or has a new key a moment later than we do, cannot decode our video before
+	// its next IDR. The others can, so it goes on until then.
+	audienceTimer := time.AfterFunc(audienceSettle, askForKeyframe)
+	audienceTimer.Stop()
+	defer audienceTimer.Stop()
+	audioReceivers.onAudience(func() { audienceTimer.Reset(audienceSettle) })
+	defer audioReceivers.onAudience(nil)
 	allocateGroup := func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (bool, error) {
 		var tx [12]byte
 		if _, err := rand.Read(tx[:]); err != nil {
@@ -723,7 +732,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					log.Warn().Err(err).Str("call_id", callID).Msg("failed to refresh group relay allocation")
 				}
 				if moved {
-					requestOurKeyframe() // what was in flight to the old relay is lost
+					vsender.requestKeyframe() // what was in flight to the old relay is lost
+					askForKeyframe()
 				}
 				allocateSent = sent
 				activeParticipantIDs := audioReceivers.ActiveParticipantIDs()
@@ -778,10 +788,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					audioReception.Retain(audioReceivers.ActiveAudioSSRCs())
 					videoReception.Retain(audioReceivers.ActiveVideoSSRCs())
 				}
+				audioStats := txPipe.SenderStats()
 				audioReports := audioReception.Reports(nowMs)
 				_, err := sendMediaSrtcpReceptionReports(
 					audioRtcp,
-					txPipe.SenderStats(),
+					&audioStats,
 					nowMs,
 					audioReports,
 					groupMode.Load() && audioReceivers.HasCommittedGroupUpdate(),
@@ -794,11 +805,18 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					return
 				}
 				videoStats := txVideoPipe.SenderStats()
-				if videoStats.PacketsSent > 0 {
-					videoReports := videoReception.Reports(nowMs)
+				// In a group call whoever sends us video gets our reports also while we send none.
+				// A 1:1 call's stay as they were: only with our own video.
+				// Source of truth: https://github.com/oxidezap/whatsapp-rust/pull/2402
+				videoReports := videoReception.Reports(nowMs)
+				if videoStats.PacketsSent > 0 || groupMode.Load() && len(videoReports) > 0 {
+					sender := &videoStats
+					if videoStats.PacketsSent == 0 {
+						sender = nil
+					}
 					_, err = sendMediaSrtcpReceptionReports(
 						videoRtcp,
-						videoStats,
+						sender,
 						nowMs,
 						videoReports,
 						groupMode.Load() && audioReceivers.HasCommittedGroupUpdate(),
@@ -825,7 +843,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}()
 
 	buf := make([]byte, 1500)
-	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid, carriedIn uint64
+	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid, carriedIn uint64
 	// heardAudio takes one decoded audio packet, sent alone or carried by another packet.
 	heardAudio := func(audio decodedParticipantAudio) {
 		audioReception.Observe(audio.SSRC, audio.Sequence, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
@@ -864,6 +882,17 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			log.Info().Uint32("ssrc", audio.SSRC).Msg("first audio carried inside another stream's packet")
 		}
 		heardAudio(*audio)
+	}
+	// unreadable reports a stream whose packets show nothing, once there are a few: a person's
+	// camera would otherwise be missing without a word.
+	faults := streamFaults{}
+	unreadable := func(h rtp.RtpHeader) {
+		pid, stream, why := audioReceivers.unreadable(h)
+		if packets, report := faults.add(time.Now(), streamFault{h.Ssrc, h.PayloadType, why}); report {
+			log.Warn().Uint32("ssrc", h.Ssrc).Uint8("payload_type", h.PayloadType).Str("why", why).
+				Uint32("pid", pid).Int("stream", stream).Int("packets", packets).
+				Msg("a stream cannot be read: nothing of it is shown")
+		}
 	}
 	for {
 		if ctx.Err() != nil {
@@ -927,7 +956,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			keyframe := rtp.RtcpRequestsKeyframe(plain, videoSelfSsrc)
 			if keyframe {
-				requestOurKeyframe()
+				// Our video goes on until the IDR: the others can still decode it.
+				// Source of truth: https://github.com/purpshell/meowcaller/commit/1d179bc7bcae33246a74bd25d0ada7646cfd3ed2
+				askForKeyframe()
 				log.Debug().Uint32("video_ssrc", videoSelfSsrc).Msg("peer requested a video keyframe")
 			}
 			if reportSsrc, ntpSeconds, ntpFraction, ok := rtp.ParseSenderReportTiming(plain); ok {
@@ -1021,12 +1052,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		if kind == mediaPayloadVideo {
 			media, vunok := audioReceivers.UnprotectVideo(pkt, e.multiParty(callID))
 			if !vunok {
-				if videoUnprotectFail++; videoUnprotectFail == 1 {
-					log.Warn().
-						Uint32("ssrc", vh.Ssrc).
-						Uint16("seq", vh.SequenceNumber).
-						Msg("video RTP arrived but failed to unprotect")
-				}
+				unreadable(vh)
 				e.c.diag.Emit("video", map[string]any{"event": "unprotect_failed", "ssrc": vh.Ssrc, "seq": vh.SequenceNumber})
 				continue
 			}
@@ -1074,7 +1100,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				vh.Marker,
 				media.Payload,
 			)
-			if takeVideoPLI(call, recoveryNeeded, lastVideoPLI, vh.Ssrc, time.Now()) {
+			asked := takeVideoPLI(call, recoveryNeeded, lastVideoPLI, vh.Ssrc, time.Now())
+			if still, requests, report := videoState.wait.after(time.Now(), recoveryNeeded, asked); report {
+				log.Warn().Uint32("ssrc", vh.Ssrc).Uint32("pid", media.PID).Bool("over", !recoveryNeeded).
+					Float64("still_s", still.Seconds()).Int("key_requests", requests).
+					Msg("a camera's picture stands still: it lost packets and waits for a key frame")
+			}
+			if asked {
 				packet, feedbackErr := videoRtcp.pictureLossIndication(vh.Ssrc)
 				if feedbackErr == nil {
 					_, feedbackErr = ch.Send(packet)
@@ -1123,6 +1155,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		if kind != mediaPayloadAudio {
 			if e.multiParty(callID) {
 				carriedAudio(audioReceivers.UnprotectAuxiliary(pkt))
+			}
+			if vh.PayloadType != rtp.RtpPayloadTypeVideoFEC { // unused, every camera has it
+				unreadable(vh)
 			}
 			log.Debug().Uint8("payload_type", vh.PayloadType).Uint32("ssrc", vh.Ssrc).Msg("dropping unknown RTP payload")
 			e.c.diag.Emit("rtp", map[string]any{
@@ -1220,9 +1255,11 @@ func prepareWasmRelayStreamSSRCs(
 	return streamSSRCs, nil
 }
 
+// sendMediaSrtcpReceptionReports sends reports through send, as Sender Reports with stats or
+// without them, when this stream has sent nothing, as Receiver Reports.
 func sendMediaSrtcpReceptionReports(
 	sender *mediaSrtcpSender,
-	stats rtp.RtcpSenderStats,
+	stats *rtp.RtcpSenderStats,
 	nowMs uint64,
 	reports []*rtp.RtcpReceptionReport,
 	groupMedia bool,
@@ -1399,10 +1436,10 @@ func (s *mediaSrtcpSender) installKeys(keys srtp.E2eSrtpKeys) {
 	s.mu.Unlock()
 }
 
-func (s *mediaSrtcpSender) senderReport(stats rtp.RtcpSenderStats, nowMs uint64, report *rtp.RtcpReceptionReport) ([]byte, error) {
+func (s *mediaSrtcpSender) senderReport(stats *rtp.RtcpSenderStats, nowMs uint64, report *rtp.RtcpReceptionReport) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	plain := rtp.BuildSenderReportWithSdesAndReception(s.ssrc, &stats, nowMs, &s.cname, report, s.profile)
+	plain := rtp.BuildSenderReportWithSdesAndReception(s.ssrc, stats, nowMs, &s.cname, report, s.profile)
 	packet, err := srtp.ProtectSrtcp(&s.keys, s.ssrc, s.index, plain)
 	if err == nil {
 		s.index++
@@ -1410,11 +1447,11 @@ func (s *mediaSrtcpSender) senderReport(stats rtp.RtcpSenderStats, nowMs uint64,
 	return packet, err
 }
 
-func (s *mediaSrtcpSender) groupSenderReport(stats rtp.RtcpSenderStats, nowMs uint64, report *rtp.RtcpReceptionReport) ([]byte, error) {
+func (s *mediaSrtcpSender) groupSenderReport(stats *rtp.RtcpSenderStats, nowMs uint64, report *rtp.RtcpReceptionReport) ([]byte, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/6e202a6d6ec5a9384bae6ccbe621966edeee6592/datasheets/group-media-rtcp-feedback.md#L53-L75
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	plain := rtp.BuildGroupSenderReport(s.ssrc, &stats, nowMs, report, rtp.RTCPGroupReportExtension{})
+	plain := rtp.BuildGroupSenderReport(s.ssrc, stats, nowMs, report, rtp.RTCPGroupReportExtension{})
 	packet, err := srtp.ProtectSrtcp(&s.keys, s.ssrc, s.index, plain)
 	if err == nil {
 		s.index++
@@ -1439,8 +1476,8 @@ func participantVideoFrame(media unprotectedParticipantMedia, orientation int, a
 	}
 }
 
-// takeVideoPLI reports whether this video packet should send a PLI to its sender: after
-// RTP loss, or when the application asked with Call.RequestPeerKeyframe or, for this
+// takeVideoPLI reports whether this video packet should send a PLI to its sender: as long as
+// a loss withholds the sender's pictures (one PLI can get lost as well), or when the application asked with Call.RequestPeerKeyframe or, for this
 // sender, Call.RequestParticipantKeyframe. The request is
 // cleared only when a PLI actually goes out, so one that meets the throttle stays pending
 // for the next packet instead of being lost.
@@ -1579,6 +1616,17 @@ func (vs *videoSender) waitsForKeyframe() bool {
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
 	return vs.active && !vs.sendGated && vs.keyframeRequired
+}
+
+// dropsUntilIDR reports whether the sender takes nothing but an IDR next, also while it is
+// closed; without a sender there is no media yet, and none before an IDR.
+func (vs *videoSender) dropsUntilIDR() bool {
+	if vs == nil {
+		return true
+	}
+	vs.mu.Lock()
+	defer vs.mu.Unlock()
+	return vs.keyframeRequired
 }
 
 // send fragments one Annex-B access unit into PT-97 RTP packets (marker on the last) and

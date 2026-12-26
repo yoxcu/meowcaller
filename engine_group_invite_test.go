@@ -1037,3 +1037,25 @@ func TestGroupSteps(t *testing.T) {
 		}
 	})
 }
+
+// A video call is accepted as one whether or not we will show a camera, a voice call never.
+func TestGroupInviteAcceptMedia(t *testing.T) {
+	for _, video := range []bool{false, true} {
+		inviteCall(t, func(it *inviteTest) {
+			var children []waBinary.Node
+			if video {
+				children = append(children, waBinary.Node{Tag: "video"})
+			}
+			it.ring(children...)
+			it.answer()
+			synctest.Wait()
+			accept := it.sent[len(it.sent)-1].GetChildren()[0]
+			if _, got := accept.GetOptionalChildByTag("video"); accept.Tag != "accept" || got != video {
+				t.Errorf("answered a call with video %t: <%s> with video %t", video, accept.Tag, got)
+			}
+			if it.call.IsVideo() != video {
+				t.Errorf("the call's video is %t, want %t", it.call.IsVideo(), video)
+			}
+		})
+	}
+}

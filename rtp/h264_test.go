@@ -69,15 +69,15 @@ func TestH264AccessUnitAssemblerWaitsForIDRAfterPacketGap(t *testing.T) {
 	if got, complete, recovery := assembler.Push(102, false, idrPackets[2]); complete || !recovery || got != nil {
 		t.Fatalf("gapped fragment = complete:%t recovery:%t bytes:%d", complete, recovery, len(got))
 	}
-	if got, complete, recovery := assembler.Push(103, true, idrPackets[3]); complete || recovery || got != nil {
+	if got, complete, recovery := assembler.Push(103, true, idrPackets[3]); complete || !recovery || got != nil {
 		t.Fatalf("damaged IDR = complete:%t recovery:%t bytes:%d", complete, recovery, len(got))
 	}
-	if got, complete, recovery := assembler.Push(103, true, []byte{0x41, 0x01}); complete || recovery || got != nil {
+	if got, complete, recovery := assembler.Push(103, true, []byte{0x41, 0x01}); complete || !recovery || got != nil {
 		t.Fatalf("reordered packet while recovering = complete:%t recovery:%t bytes:%d", complete, recovery, len(got))
 	}
 
 	delta := []byte{0x41, 0x9a, 0x01}
-	if got, complete, recovery := assembler.Push(104, true, delta); complete || recovery || got != nil {
+	if got, complete, recovery := assembler.Push(104, true, delta); complete || !recovery || got != nil {
 		t.Fatalf("delta after loss = complete:%t recovery:%t bytes:%d", complete, recovery, len(got))
 	}
 
@@ -89,12 +89,12 @@ func TestH264AccessUnitAssemblerWaitsForIDRAfterPacketGap(t *testing.T) {
 	}
 }
 
-func TestH264AccessUnitAssemblerBoundsMarkerFreeStreamAndRequestsRecoveryOnce(t *testing.T) {
+func TestH264AccessUnitAssemblerBoundsMarkerFreeStream(t *testing.T) {
 	// Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/transport/h264_packet.go#L138-L210
 	var assembler H264AccessUnitAssembler
 	payload := make([]byte, 64<<10)
 	payload[0] = 0x41
-	recoveryRequests := 0
+	recovering := false
 	var sequence uint16
 	for total := 0; total < maxAccessUnitBytes*2; total += len(payload) {
 		_, complete, recovery := assembler.Push(sequence, false, payload)
@@ -102,18 +102,19 @@ func TestH264AccessUnitAssemblerBoundsMarkerFreeStreamAndRequestsRecoveryOnce(t 
 		if complete {
 			t.Fatal("marker-free stream emitted an access unit")
 		}
-		if recovery {
-			recoveryRequests++
+		if recovering && !recovery {
+			t.Fatal("the assembler no longer needs a key frame, without one")
 		}
+		recovering = recovery
 		if len(assembler.accessUnit) > maxAccessUnitBytes {
 			t.Fatalf("access unit grew to %d bytes", len(assembler.accessUnit))
 		}
 	}
-	if recoveryRequests != 1 {
-		t.Fatalf("recovery requests = %d, want 1", recoveryRequests)
+	if !recovering {
+		t.Fatal("no key frame is needed after an access unit that was too large")
 	}
 
-	if got, complete, recovery := assembler.Push(sequence, true, []byte{0x41, 1}); complete || recovery || got != nil {
+	if got, complete, recovery := assembler.Push(sequence, true, []byte{0x41, 1}); complete || !recovery || got != nil {
 		t.Fatalf("delta while recovering = complete:%t recovery:%t bytes:%d", complete, recovery, len(got))
 	}
 	sequence++
@@ -132,21 +133,21 @@ func TestH264AccessUnitAssemblerBoundsFragmentedNALU(t *testing.T) {
 		t.Fatalf("FU start = complete:%t recovery:%t", complete, recovery)
 	}
 	continuation := append([]byte{0x7c, 0x05}, make([]byte, 64<<10)...)
-	recoveryRequests := 0
+	recovering := false
 	for sequence := uint16(2); sequence < 80; sequence++ {
 		_, complete, recovery := assembler.Push(sequence, false, continuation)
 		if complete {
 			t.Fatal("unterminated FU emitted an access unit")
 		}
 		if recovery {
-			recoveryRequests++
+			recovering = true
 		}
 		if len(assembler.depacketizer.fuBuf) > maxFuReassemblyBytes {
 			t.Fatalf("FU buffer grew to %d bytes", len(assembler.depacketizer.fuBuf))
 		}
 	}
-	if recoveryRequests != 1 {
-		t.Fatalf("fragment recovery requests = %d, want 1", recoveryRequests)
+	if !recovering {
+		t.Fatal("no key frame is needed after a NAL unit that was too large")
 	}
 }
 

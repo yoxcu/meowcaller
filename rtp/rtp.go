@@ -25,7 +25,10 @@ const (
 	RtpPayloadTypeAppData uint8 = 119
 	// RtpPayloadTypeH264 is the WhatsApp video (H.264) RTP payload type, used to demux
 	// video off the relay. Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/core/types.go#L44
-	RtpPayloadTypeH264          uint8  = 97
+	RtpPayloadTypeH264 uint8 = 97
+	// RtpPayloadTypeVideoFEC is the FlexFEC-03 stream beside each camera's.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/pull/1783
+	RtpPayloadTypeVideoFEC      uint8  = 103
 	WhatsappRtpExtensionProfile uint16 = 0xdebe
 	WhatsappRtpHeaderSize       int    = 16
 	WhatsappRtpHeaderDtxSize    int    = 20

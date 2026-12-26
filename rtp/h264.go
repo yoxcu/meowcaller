@@ -177,53 +177,51 @@ type H264AccessUnitAssembler struct {
 }
 
 // Push consumes one ordered RTP payload and returns a complete, decodable access
-// unit when the marker closes the frame.
-func (a *H264AccessUnitAssembler) Push(sequence uint16, marker bool, payload []byte) ([]byte, bool, bool) {
+// unit when the marker closes the frame. keyframeNeeded says that a loss withholds every
+// access unit from here on until an IDR.
+func (a *H264AccessUnitAssembler) Push(sequence uint16, marker bool, payload []byte) (accessUnit []byte, complete, keyframeNeeded bool) {
 	// Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/transport/h264_packet.go#L138-L210
-	recoveryNeeded := false
 	if a.hasSequence && sequence != a.expectedSeq {
-		recoveryNeeded = !a.keyframeNeeded
-		a.depacketizer = H264Depacketizer{}
-		a.accessUnit = nil
-		a.keyframeNeeded = true
+		a.damaged()
 	}
 	a.hasSequence = true
 	a.expectedSeq = sequence + 1
 
 	for _, nalu := range a.depacketizer.Depacketize(payload) {
 		if len(a.accessUnit)+4+len(nalu) > maxAccessUnitBytes {
-			recoveryNeeded = recoveryNeeded || !a.keyframeNeeded
-			a.depacketizer = H264Depacketizer{}
-			a.accessUnit = nil
-			a.keyframeNeeded = true
+			a.damaged()
 			break
 		}
 		a.accessUnit = append(a.accessUnit, 0x00, 0x00, 0x00, 0x01)
 		a.accessUnit = append(a.accessUnit, nalu...)
 	}
 	if a.depacketizer.overflow {
-		recoveryNeeded = recoveryNeeded || !a.keyframeNeeded
-		a.depacketizer = H264Depacketizer{}
-		a.accessUnit = nil
-		a.keyframeNeeded = true
+		a.damaged()
 	}
 	if !marker {
-		return nil, false, recoveryNeeded
+		return nil, false, a.keyframeNeeded
 	}
 
-	accessUnit := a.accessUnit
+	accessUnit = a.accessUnit
 	a.accessUnit = nil
 	a.depacketizer = H264Depacketizer{}
 	if len(accessUnit) == 0 {
-		return nil, false, recoveryNeeded
+		return nil, false, a.keyframeNeeded
 	}
 	if a.keyframeNeeded {
 		if !AUHasIDR(accessUnit) {
-			return nil, false, recoveryNeeded
+			return nil, false, true
 		}
 		a.keyframeNeeded = false
 	}
-	return accessUnit, true, recoveryNeeded
+	return accessUnit, true, false
+}
+
+// damaged drops the access unit under way; those after it refer to it.
+func (a *H264AccessUnitAssembler) damaged() {
+	a.depacketizer = H264Depacketizer{}
+	a.accessUnit = nil
+	a.keyframeNeeded = true
 }
 
 // Depacketize consumes one RTP payload and returns the NAL units it produced (zero for a

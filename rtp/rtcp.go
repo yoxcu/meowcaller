@@ -12,6 +12,7 @@ import (
 
 const (
 	RtcpPtSr         uint8 = 200
+	RtcpPtRr         uint8 = 201
 	RtcpPtSdes       uint8 = 202
 	RtcpPtPsfb       uint8 = 206
 	RtcpPtWaCompact  uint8 = 208
@@ -327,16 +328,16 @@ func BuildSenderReportWithSdes(localSsrc uint32, stats *RtcpSenderStats, nowMs u
 
 // BuildSenderReportWithSdesAndReception builds WhatsApp's native 1:1 compound
 // report. Its receive block is the RFC 3550 layout followed by 24 zero-valued
-// transport/BWE fields, matching the native unavailable-value representation.
+// transport/BWE fields, matching the native unavailable-value representation. Without stats,
+// from who has sent no RTP, it is the Receiver Report form (reportHead).
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/c39e654b/wacore/src/voip/rtcp.rs#L1199-L1223
 // Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d37b1756d05fb34c9b6c2410c48dd20d27394929/wacore/src/voip/rtcp.rs#L461-L583
 func BuildSenderReportWithSdesAndReception(localSsrc uint32, stats *RtcpSenderStats, nowMs uint64, cname *[WhatsappRtcpCnameLen]byte, report *RtcpReceptionReport, profileExtension bool) []byte {
-	sr := BuildSenderReport(localSsrc, stats, nowMs)
+	out := reportHead(localSsrc, stats, nowMs)
 	if profileExtension {
-		sr[0] |= 0x10
+		out[0] |= 0x10
 	}
 	sdes := BuildSourceDescription(localSsrc, cname, profileExtension)
-	out := make([]byte, 0, len(sr)+48+len(sdes))
-	out = append(out, sr[:]...)
 	if report != nil {
 		out[0] |= 1
 		out = appendReceptionReport(out, report)
@@ -347,25 +348,30 @@ func BuildSenderReportWithSdesAndReception(localSsrc uint32, stats *RtcpSenderSt
 	return out
 }
 
-// BuildGroupSenderReport builds the capture-observed group audio SR with one
-// reception block, its opaque extension, and no SDES packet.
-func BuildGroupSenderReport(localSSRC uint32, stats *RtcpSenderStats, nowMs uint64, report *RtcpReceptionReport, extension RTCPGroupReportExtension) []byte {
-	// Source of truth: https://github.com/purpshell/meowcaller/blob/6e202a6d6ec5a9384bae6ccbe621966edeee6592/datasheets/group-media-rtcp-feedback.md#L53-L75
-	if stats == nil {
-		stats = &RtcpSenderStats{}
-	}
-	sender := BuildSenderReport(localSSRC, stats, nowMs)
-	return buildGroupSenderReportFromSenderSection(sender, report, extension)
-}
-
-func buildGroupSenderReportFromSenderSection(sender [28]byte, report *RtcpReceptionReport, extension RTCPGroupReportExtension) []byte {
-	// Source of truth: https://github.com/purpshell/meowcaller/blob/6e202a6d6ec5a9384bae6ccbe621966edeee6592/datasheets/group-media-rtcp-feedback.md#L53-L75
-	if report == nil {
+// reportHead is a report before its first block: a Sender Report's 28 bytes, or without
+// stats a Receiver Report's 8 (RFC 3550 6.4.2), which has no sender info.
+func reportHead(localSSRC uint32, stats *RtcpSenderStats, nowMs uint64) []byte {
+	if stats != nil {
+		sender := BuildSenderReport(localSSRC, stats, nowMs)
 		return sender[:]
 	}
-	sender[0] = sender[0]&0xe0 | 1
-	out := make([]byte, 0, len(sender)+24+len(extension))
-	out = append(out, sender[:]...)
+	return binary.BigEndian.AppendUint32([]byte{0x80, RtcpPtRr, 0, 1}, localSSRC)
+}
+
+// BuildGroupSenderReport builds the capture-observed group audio SR with one
+// reception block, its opaque extension, and no SDES packet. Without stats it is the
+// Receiver Report form of the same (reportHead).
+func BuildGroupSenderReport(localSSRC uint32, stats *RtcpSenderStats, nowMs uint64, report *RtcpReceptionReport, extension RTCPGroupReportExtension) []byte {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/6e202a6d6ec5a9384bae6ccbe621966edeee6592/datasheets/group-media-rtcp-feedback.md#L53-L75
+	return buildGroupSenderReportFromSenderSection(reportHead(localSSRC, stats, nowMs), report, extension)
+}
+
+func buildGroupSenderReportFromSenderSection(out []byte, report *RtcpReceptionReport, extension RTCPGroupReportExtension) []byte {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/6e202a6d6ec5a9384bae6ccbe621966edeee6592/datasheets/group-media-rtcp-feedback.md#L53-L75
+	if report == nil {
+		return out
+	}
+	out[0] = out[0]&0xe0 | 1
 	out = appendReceptionReport(out, report)
 	out = append(out, extension[:]...)
 	binary.BigEndian.PutUint16(out[2:4], uint16(len(out)/4-1))

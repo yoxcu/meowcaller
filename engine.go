@@ -301,15 +301,19 @@ func (e *engine) sendVideoFrame(callID string, au []byte, duration time.Duration
 
 // mediaResumed asks for the key frame our video needs after a pause that lost frames.
 func (e *engine) mediaResumed(call *Call) {
-	e.mu.Lock()
-	var vs *videoSender
-	if m := e.calls[call.id]; m != nil {
-		vs = m.videoTx
-	}
-	e.mu.Unlock()
-	if vs.waitsForKeyframe() {
+	if e.videoSenderOf(call.id).waitsForKeyframe() {
 		call.requestVideoKeyframe()
 	}
+}
+
+// videoSenderOf is the call's video sender, nil without media.
+func (e *engine) videoSenderOf(callID string) *videoSender {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m := e.calls[callID]; m != nil {
+		return m.videoTx
+	}
+	return nil
 }
 
 func (e *engine) transitionVideo(callID string, transition int) error {
@@ -1170,14 +1174,28 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 		// (state=11) acceptance signal. whatsmeow's generic typeless ack does not satisfy the
 		// sender, which then cancels the upgrade after ~5s before streaming any video.
 		e.ackVideoStanza(callNode)
-		e.onVideoStanza(&kids[0])
+		e.onVideoStanza(&kids[0], stanzaSender(callNode))
 		return true
 	}
 	return false
 }
 
+// stanzaSender is the device a <call> node came from. A stanza that comes from the group
+// call itself (<call-id>@call) names it as its participant, or not at all: empty.
+func stanzaSender(callNode *waBinary.Node) types.JID {
+	ag := callNode.AttrGetter()
+	for _, attr := range []string{"from", "participant"} {
+		jid := ag.OptionalJIDOrEmpty(attr)
+		switch jid.Server {
+		case types.HiddenUserServer, types.DefaultUserServer, types.HostedLIDServer, types.HostedServer:
+			return jid
+		}
+	}
+	return types.EmptyJID
+}
+
 // logGroupMemberStanza logs what a mute_v2 or video stanza of a group call says about its
-// sender: neither OnMuteState nor OnVideoState names one.
+// sender, all of it: OnMuteState names none, OnVideoState only a device.
 func (e *engine) logGroupMemberStanza(callNode, child *waBinary.Node) {
 	if child.Tag != "mute_v2" && child.Tag != "video" {
 		return
@@ -1216,8 +1234,9 @@ func (e *engine) ackVideoStanza(callNode *waBinary.Node) {
 
 // onVideoStanza handles an inbound standalone <video> state stanza — the peer's video
 // on/off and device orientation — and fires the Call's OnVideoState listener. whatsmeow
-// surfaces no event for it (same as mute_v2), so it is intercepted here.
-func (e *engine) onVideoStanza(v *waBinary.Node) {
+// surfaces no event for it (same as mute_v2), so it is intercepted here. from is
+// stanzaSender's.
+func (e *engine) onVideoStanza(v *waBinary.Node, from types.JID) {
 	ag := v.AttrGetter()
 	callID := ag.String("call-id")
 	if callID == "" {
@@ -1307,6 +1326,7 @@ func (e *engine) onVideoStanza(v *waBinary.Node) {
 	if call != nil {
 		if fn := call.onVideoStateFn(); fn != nil {
 			fn(VideoState{
+				Sender:      from,
 				Active:      state == signaling.VideoStateEnabled,
 				Upgrade:     state == signaling.VideoStateUpgradeRequest || state == signaling.VideoStateUpgradeRequestV2,
 				Orientation: orientation,

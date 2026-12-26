@@ -645,7 +645,9 @@ func (c *Call) OnVideoState(fn func(VideoState)) {
 }
 
 // OnVideoKeyframeRequest registers a callback for authenticated WhatsApp PLI/FIR
-// feedback. Encoded video sources should make their next access unit an IDR.
+// feedback. Encoded video sources should make their next access unit an IDR. It also fires
+// when we need one ourselves: someone joined a group call or its key changed, our video was
+// held or lost (VideoWaitsForKeyframe).
 func (c *Call) OnVideoKeyframeRequest(fn func()) {
 	c.mu.Lock()
 	c.onVideoKeyframeRequest = fn
@@ -774,6 +776,11 @@ func (c *Call) keyframeRequested(ssrc uint32) {
 	c.peerKeyframeWanted.Store(false)
 	delete(c.participantKeyframes, ssrc)
 }
+
+// VideoWaitsForKeyframe reports whether every access unit we send is dropped until an IDR:
+// before the first one, and after ours were not sent. A peer that asks for a key frame does
+// not stop the others' video: the access units until then still go out.
+func (c *Call) VideoWaitsForKeyframe() bool { return c.eng.videoSenderOf(c.id).dropsUntilIDR() }
 
 func (c *Call) requestVideoKeyframe() {
 	c.mu.Lock()
