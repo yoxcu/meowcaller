@@ -3,6 +3,7 @@ package meowcaller
 import (
 	"bytes"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -361,6 +362,15 @@ func TestRedPayloadTypeIsOneStream(t *testing.T) {
 	frame := voice.payload(t)
 	if !slices.Equal(decode(red, redPayload(frame)), ref.Decode(frame)) {
 		t.Error("malformed payloads changed the stream after them")
+	}
+
+	// Malformed payloads are reported once each hundred, with the first byte.
+	malformed := regexp.MustCompile(`"level":"warn".*"malformed":\d+,"first_byte":"86"`)
+	for range 147 { // 150 with the three above
+		decode(red, []byte{0x86, 200, 0x00, 0x50, 1, 2})
+	}
+	if strings.Count(log.String(), `"level":"warn"`) != 2 || len(malformed.FindAllString(log.String(), -1)) != 2 {
+		t.Errorf("want 2 warnings for 150 malformed payloads:\n%s", &log)
 	}
 }
 

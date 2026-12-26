@@ -70,11 +70,12 @@ func TestDecodeKeepsCapturedBareFrames(t *testing.T) {
 	}
 }
 
+// Pauses are silent and not reported, nor is an empty frame, a lost one.
 func TestDecodeDtxIsSilentAndNotReported(t *testing.T) {
 	var log bytes.Buffer
 	dec := NewMlowDecoder(WithLogger(zerolog.New(&log).Level(zerolog.DebugLevel)))
 	for _, p := range [][]byte{
-		{0x00}, {0x10}, {0x88}, {0x90}, {0x90, 0xb8, 0x14, 0x14, 0xc4}, {0x08, 1, 2}, {0x0a, 1, 2}, {0x30, 1, 2, 3},
+		{}, {0x00}, {0x10}, {0x88}, {0x90}, {0x90, 0xb8, 0x14, 0x14, 0xc4}, {0x08, 1, 2}, {0x0a, 1, 2}, {0x30, 1, 2, 3},
 	} {
 		if pcm := dec.Decode(p); len(pcm) == 0 || energy(pcm) != 0 {
 			t.Errorf("% x: %d samples, energy %.3f", p, len(pcm), energy(pcm))
@@ -90,7 +91,6 @@ func TestDecodeDtxIsSilentAndNotReported(t *testing.T) {
 func TestDecodeReportsUnknownSilence(t *testing.T) {
 	secret := []byte{0xde, 0xad, 0xbe, 0xef}
 	for name, p := range map[string][]byte{
-		"empty":                    {},
 		"RED header":               append([]byte{0x86, 0x02, 0x00, 1, 2, 0x50}, bytes.Repeat(secret, 8)...),
 		"RED main marker":          append([]byte{0x00, 0x50}, bytes.Repeat(secret, 8)...),
 		"no valid container":       append([]byte{0x92, 0x01}, bytes.Repeat(secret, 8)...),
@@ -109,11 +109,7 @@ func TestDecodeReportsUnknownSilence(t *testing.T) {
 		if warnings(out) != 2 || strings.Count(out, "\n") != 2 {
 			t.Errorf("%s: want 2 warnings for 150 payloads:\n%s", name, out)
 		}
-		first := ""
-		if len(p) > 0 {
-			first = hex.EncodeToString(p[:1])
-		}
-		if !strings.Contains(out, `"first_byte":"`+first+`"`) || strings.Contains(out, hex.EncodeToString(secret[:2])) {
+		if !strings.Contains(out, `"first_byte":"`+hex.EncodeToString(p[:1])+`"`) || strings.Contains(out, hex.EncodeToString(secret[:2])) {
 			t.Errorf("%s: warning without the first byte or with content:\n%s", name, out)
 		}
 	}

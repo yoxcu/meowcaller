@@ -94,7 +94,7 @@ func (d *MlowDecoder) noteSilence(frame []byte, toc SmplTOC) {
 	}
 	d.log.Warn().
 		Uint32("silenced", d.silenced).
-		Hex("first_byte", frame[:min(1, len(frame))]).
+		Hex("first_byte", frame[:1]).
 		Int("frame_bytes", len(frame)).
 		Bool("std_opus", toc.StdOpus).
 		Bool("sid", toc.SID).
@@ -142,8 +142,7 @@ func splitContainer(p []byte) ([][]byte, bool) {
 
 func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/decoder.rs#L74-L99
-	if len(frame) == 0 {
-		d.noteSilence(frame, SmplTOC{})
+	if len(frame) == 0 { // a lost frame: whoever lost it reports it
 		return make([]float32, opusFrameSamps)
 	}
 	toc := ParseSmplTOC(frame[0], d.log)

@@ -67,8 +67,9 @@ type participantAudioReceiver struct {
 	log          zerolog.Logger
 	// audioType is the payload type of the last audio packet, 0 before the first;
 	// typeChanges counts its changes.
-	audioType   uint8
-	typeChanges int
+	audioType    uint8
+	typeChanges  int
+	malformedRED uint32 // audio payloads whose RED layer did not parse
 }
 
 // sequenceWindow knows which of the newest 64 sequence numbers of a stream were taken.
@@ -1012,7 +1013,8 @@ func (r *participantAudioReceiver) decodeAudio(header rtp.RtpHeader, payload []b
 
 // mlowPayload is payload without the RED layer, which its payload type alone announces: a
 // phone may switch the type within a call, on one continuous stream. A malformed RED
-// payload is nil, a lost frame to the decoder. The first changes of the type are logged.
+// payload is nil, a lost frame to the decoder. The first changes of the type are logged, and
+// the first and every hundredth malformed payload.
 func (r *participantAudioReceiver) mlowPayload(payloadType uint8, payload []byte) []byte {
 	if payloadType != r.audioType {
 		if r.typeChanges++; r.typeChanges <= 20 {
@@ -1027,7 +1029,11 @@ func (r *participantAudioReceiver) mlowPayload(payloadType uint8, payload []byte
 	}
 	main, err := mlow.SplitRedMain(payload)
 	if err != nil {
-		r.log.Debug().Err(err).Int("payload_bytes", len(payload)).Msg("malformed RED audio payload, emitting silence")
+		if r.malformedRED++; r.malformedRED%100 == 1 {
+			r.log.Warn().Err(err).Uint32("malformed", r.malformedRED).
+				Hex("first_byte", payload[:min(1, len(payload))]).Int("payload_bytes", len(payload)).
+				Msg("malformed RED audio payload, emitting silence")
+		}
 	}
 	return main
 }
