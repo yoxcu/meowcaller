@@ -63,37 +63,13 @@ type participantAudioReceiver struct {
 	decoder       participantAudioDecoder
 	// auxiliaryROC is the ROC state of the streams read only for the audio they carry.
 	auxiliaryROC map[uint32]*srtp.RecvRocTracker
-	heard        sequenceWindow
+	arrived      *lateAudioFilter // of the audio stream, sent alone or carried
 	log          zerolog.Logger
 	// audioType is the payload type of the last audio packet, 0 before the first;
 	// typeChanges counts its changes.
 	audioType    uint8
 	typeChanges  int
 	malformedRED uint32 // audio payloads whose RED layer did not parse
-}
-
-// sequenceWindow knows which of the newest 64 sequence numbers of a stream were taken.
-type sequenceWindow struct {
-	started bool
-	newest  uint16
-	taken   uint64
-}
-
-// take marks seq and reports whether it is new. A number from before the window is a stream
-// that started over, not a repetition.
-func (w *sequenceWindow) take(seq uint16) bool {
-	ahead := int(int16(seq - w.newest))
-	switch {
-	case !w.started || ahead <= -64:
-		*w = sequenceWindow{started: true, newest: seq, taken: 1}
-	case ahead > 0:
-		w.newest, w.taken = seq, w.taken<<ahead|1
-	case w.taken&(1<<-ahead) != 0:
-		return false
-	default:
-		w.taken |= 1 << -ahead
-	}
-	return true
 }
 
 type installedGroupRawEpoch struct {
@@ -268,7 +244,7 @@ func (r *participantReceiveRegistry) newReceiver(userJID, deviceJID types.JID, p
 		pid: pid, hasPID: hasPID, ssrc: ssrc, streamSSRCs: streamSSRCs,
 		videoSSRC: videoSSRC, appDataSSRC: appDataSSRC,
 		pipe: pipe, videoPipe: videoPipe, appDataPipe: appDataPipe,
-		srtcp: srtcpReceiver, decoder: r.decoderFactory(),
+		srtcp: srtcpReceiver, decoder: r.decoderFactory(), arrived: newLateAudioFilter(),
 		log: r.log.With().Str("participant_id", r.names.text(participantID)).Logger(),
 	}, nil
 }
@@ -905,16 +881,17 @@ func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) *decodedP
 }
 
 // decodeCarried decodes the audio packet carried by an authenticated packet of r's other
-// streams, nil if it is refused: another participant's, or one heard already. r.mu must be
+// streams, nil if it is refused: another participant's, or a late or repeated one. r.mu must be
 // held.
 func (r *participantAudioReceiver) decodeCarried(carried []byte) *decodedParticipantAudio {
 	header, ok := rtp.ParseRtpHeader(carried)
 	size, sized := rtp.RtpHeaderByteLength(carried)
 	if !ok || !sized || size >= len(carried) || header.Ssrc != r.ssrc ||
-		!rtp.IsWhatsappOpusRtpPayload(header.PayloadType) || !r.heard.take(header.SequenceNumber) ||
+		!rtp.IsWhatsappOpusRtpPayload(header.PayloadType) || r.arrived.late(r.ssrc, header.SequenceNumber) ||
 		!r.pipe.acceptCarried(header.SequenceNumber) {
 		return nil
 	}
+	r.arrived.accept(r.ssrc, header.SequenceNumber)
 	audio := r.decodeAudio(header, carried[size:])
 	return &audio
 }
@@ -1014,6 +991,20 @@ func (r *participantReceiveRegistry) ActiveVideoSSRCs() []uint32 {
 	return ssrcs
 }
 
+// lateAudio reports whether the audio packet with this header comes after a newer one of its
+// stream, or repeats one; such a packet must not reach DecodeAudio.
+func (r *participantReceiveRegistry) lateAudio(header rtp.RtpHeader) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	receiver := r.bySSRC[header.Ssrc]
+	if receiver == nil {
+		return false
+	}
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	return receiver.arrived.late(header.Ssrc, header.SequenceNumber)
+}
+
 func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticipantAudio, bool) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/ca4ba64503efeb86c337ee37cb00c4da540c632c/datasheets/group-media-receive.md#L37-L44
 	header, ok := rtp.ParseRtpHeader(packet)
@@ -1038,7 +1029,7 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 			Msg("participant audio failed authentication")
 		return decodedParticipantAudio{}, false
 	}
-	receiver.heard.take(authenticatedHeader.SequenceNumber)
+	receiver.arrived.accept(receiver.ssrc, authenticatedHeader.SequenceNumber)
 	return receiver.decodeAudio(authenticatedHeader, payload), true
 }
 

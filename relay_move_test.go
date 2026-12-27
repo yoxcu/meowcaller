@@ -56,6 +56,8 @@ func (c *fakeRelayChannel) Recv(buf []byte) (int, error) {
 	}
 }
 
+func (c *fakeRelayChannel) BufferedAmount() uint64 { return 0 }
+
 func (c *fakeRelayChannel) Close() error {
 	c.once.Do(func() {
 		if c.onClose != nil {
@@ -311,6 +313,7 @@ func TestGroupCallFollowsItsRelay(t *testing.T) {
 			heard, keyframes := make(chan ParticipantAudioFrame, 64), make(chan struct{}, 8)
 			mt.call.OnParticipantAudio(func(f ParticipantAudioFrame) { heard <- f })
 			mt.call.OnVideoKeyframeRequest(func() { keyframes <- struct{}{} })
+			mt.eng.calls["CID"].localVideo = true
 			a := mt.start()
 			member := mt.memberSide()
 			b := newFakeRelayChannel()

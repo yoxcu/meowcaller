@@ -61,9 +61,6 @@ func TestGroupAnswerSendsImmediateCallScopedAccept(t *testing.T) {
 	if attrs.String("call-id") != "GROUP" || attrs.JID("call-creator") != creator {
 		t.Fatalf("accept identity = %#v", children[0].Attrs)
 	}
-	if eng.calls["GROUP"].acceptPending {
-		t.Fatal("group accept was incorrectly deferred to mute_v2")
-	}
 }
 
 func TestInitialGroupAckPublishesAuthoritativeRoster(t *testing.T) {
@@ -754,4 +751,22 @@ func TestGroupRekeyAtAnswerIsCompletedAndClaimed(t *testing.T) {
 			t.Fatalf("encrypted %d times, want once; claim %d, log:\n%s", encrypted, m.groupRekeyTxID, buf)
 		}
 	})
+}
+
+func TestVideoGroupAnswerAcceptsWithVideo(t *testing.T) {
+	eng, call, _ := testGroupEngine("GROUP")
+	eng.calls["GROUP"].localVideo = true
+	eng.calls["GROUP"].remoteVideo = true
+	var sent waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = node
+		return nil
+	}
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	accept := sent.GetChildren()[0]
+	if _, ok := accept.GetOptionalChildByTag("video"); !ok {
+		t.Fatal("a video group invite was accepted audio-only")
+	}
 }

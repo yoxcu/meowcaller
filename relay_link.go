@@ -12,6 +12,7 @@ var errRelayLinkClosed = errors.New("meowcaller: relay link is closed")
 type relayChannel interface {
 	Send(packet []byte) (int, error)
 	Recv(buf []byte) (int, error)
+	BufferedAmount() uint64
 	Close() error
 }
 
@@ -69,6 +70,9 @@ func (l *relayLink) Send(packet []byte) (int, error) {
 		return n, err
 	}
 }
+
+// BufferedAmount is the backlog of the current channel.
+func (l *relayLink) BufferedAmount() uint64 { return l.current().BufferedAmount() }
 
 // Recv reads one packet from the current channel, and goes on with the new one when the
 // channel it waits on is replaced. Its error is final.

@@ -54,10 +54,10 @@ func TestVideoPLIThrottleIsParticipantScoped(t *testing.T) {
 func TestParticipantVideoFrameCarriesRTPTimestamp(t *testing.T) {
 	media := unprotectedParticipantMedia{
 		ParticipantID: "300:4@lid",
-		Header:        rtp.RtpHeader{Marker: true, Ssrc: 0x12345678, Timestamp: 0xfffff000},
+		Header:        rtp.RtpHeader{Marker: true, Ssrc: 0x12345678, Timestamp: 0xfffff600}, // of a later unit
 	}
 	au := []byte{0, 0, 0, 1, 0x65, 1}
-	got := participantVideoFrame(media, 1, au)
+	got := participantVideoFrame(media, 1, rtp.VideoAccessUnit{RTPTimestamp: 0xfffff000, Data: au})
 	if got.RTPTimestamp != 0xfffff000 || got.SSRC != 0x12345678 || got.Orientation != 1 ||
 		got.ParticipantID != "300:4@lid" || !bytes.Equal(got.AccessUnit, au) {
 		t.Fatalf("participant frame = %#v", got)
@@ -323,5 +323,107 @@ func TestMediaSrtcpReceiverRekeysForAnsweringDevice(t *testing.T) {
 	}
 	if _, _, ok := receiver.unprotect(ssrc, packet); !ok {
 		t.Fatal("rekeyed SRTCP receiver rejected answering-device report")
+	}
+}
+
+func TestPeerKeyframeRequestAsksForIDRWithoutGatingDeltas(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500),
+		active: true, keyframeRequired: true, requestIDR: func() { asked++ },
+	}
+	idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	if packets := sender.protectAccessUnit(idr, 50*time.Millisecond); len(packets) == 0 {
+		t.Fatal("first IDR was not sent")
+	}
+
+	sender.peerRequestedKeyframe()
+	if asked != 1 {
+		t.Fatalf("source asked for %d IDRs, want 1", asked)
+	}
+	if packets := sender.protectAccessUnit(delta, 50*time.Millisecond); len(packets) == 0 {
+		t.Fatal("a peer PLI held back the delta that follows it")
+	}
+}
+
+type fakeVideoChannel struct {
+	buffered uint64
+	sent     int
+}
+
+func (c *fakeVideoChannel) Send(packet []byte) (int, error) {
+	c.sent++
+	return len(packet), nil
+}
+
+func (c *fakeVideoChannel) BufferedAmount() uint64 { return c.buffered }
+
+func TestVideoSenderDropsWholeAccessUnitsWhileTheRelayIsCongested(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	ch := &fakeVideoChannel{}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: ch,
+		active: true, keyframeRequired: true, requestIDR: func() { asked++ },
+	}
+	idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	sender.send(idr, 50*time.Millisecond)
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 2 || asked != 0 {
+		t.Fatalf("uncongested: sent %d packets, asked %d IDRs; want 2 and 0", ch.sent, asked)
+	}
+
+	ch.buffered = videoCongestionBufferedBytes + 1
+	sender.send(delta, 50*time.Millisecond)
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 2 {
+		t.Fatalf("congested channel was handed %d more packets", ch.sent-2)
+	}
+	if asked != 1 {
+		t.Fatalf("congestion asked for %d IDRs, want 1", asked)
+	}
+	sender.send(idr, 50*time.Millisecond)
+	if ch.sent != 2 || asked != 2 {
+		t.Fatalf("an IDR dropped to congestion: sent %d, asked %d; want 2 and 2", ch.sent, asked)
+	}
+
+	ch.buffered = 0
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 2 {
+		t.Fatal("a delta went out after a congestion drop, before an IDR")
+	}
+	sender.send(idr, 50*time.Millisecond)
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 4 {
+		t.Fatalf("after the recovery IDR sent %d packets, want 4", ch.sent)
+	}
+}
+
+func TestVideoSenderWaitsForAnIDRAfterARelayReconnect(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500),
+		active: true, requestIDR: func() { asked++ },
+	}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	sender.relayReconnected()
+	if asked != 1 {
+		t.Fatalf("source asked for %d IDRs after a reconnect, want 1", asked)
+	}
+	if packets := sender.protectAccessUnit(delta, 50*time.Millisecond); len(packets) != 0 {
+		t.Fatal("a delta went to the new relay before an IDR")
 	}
 }

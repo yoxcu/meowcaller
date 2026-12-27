@@ -566,9 +566,8 @@ func TestGroupInviteWithoutMedia(t *testing.T) {
 			t.Fatal(err)
 		}
 		mt.dialed(relayA).answer <- relayAnswer{err: errors.New("unreachable")}
-		mt.mediaGone()
-		if len(mt.ended) != 0 {
-			t.Fatalf("ended: %q", <-mt.ended)
+		if reason := <-mt.ended; reason != "media_lost" {
+			t.Fatalf("ended: %q", reason)
 		}
 	})
 }
@@ -649,18 +648,14 @@ func TestOtherCallsTellWhatsAppTheirEnd(t *testing.T) {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				if len(it.sent) == 1 && it.sent[0].GetChildren()[0].Attrs["count"] != nil {
-					t.Errorf("%s: the reject has a count", tc.name)
-				}
 				it.sends(tc.name, want)
 			})
 		}
 	}
 }
 
-// The server's refusal ends a call when it is the offer's, or a 1:1 call's accept; a
-// refused accept of a group call waits for groupMediaLimit, any other stanza's says
-// nothing about the call, nor does an offer's once the call is active: it rang one person.
+// The server's refusal ends a call when it is the offer's; any other stanza's, also the
+// accept's of a call that may run already, says nothing about the call, nor does an offer's once the call is active: it rang one person.
 func TestCallAckError(t *testing.T) {
 	for _, tc := range []struct {
 		stanza string
@@ -671,7 +666,7 @@ func TestCallAckError(t *testing.T) {
 		{"offer", false, CallPhaseCalling, true}, {"offer", true, CallPhaseCalling, true},
 		{"offer", true, CallPhaseConnecting, true}, {"offer", true, CallPhaseActive, false},
 		{"", false, CallPhaseCalling, true}, {"", true, CallPhaseCalling, true},
-		{"accept", false, CallPhaseCalling, true}, {"accept", true, CallPhaseCalling, false},
+		{"accept", false, CallPhaseCalling, false}, {"accept", true, CallPhaseCalling, false},
 		{"preaccept", false, CallPhaseCalling, false}, {"enc_rekey", true, CallPhaseCalling, false},
 		{"video", false, CallPhaseCalling, false}, {"relaylatency", false, CallPhaseCalling, false},
 	} {

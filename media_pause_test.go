@@ -1,13 +1,17 @@
 package meowcaller
 
 import (
+	"context"
+	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/purpshell/meowcaller/relay"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/srtp"
 	"github.com/purpshell/meowcaller/stun"
+	waBinary "go.mau.fi/whatsmeow/binary"
 )
 
 // SetMediaPaused on the real media loop: while paused neither audio nor video leaves,
@@ -127,4 +131,40 @@ func TestSetMediaPaused(t *testing.T) {
 	if h.SequenceNumber != lastVideo.SequenceNumber+1 || h.VideoExtension == nil || h.VideoExtension.MediaFrameInfo != rtp.VideoMediaFrameInfoIDR {
 		t.Errorf("video resumes with %+v after packet %d, want the IDR next", h, lastVideo.SequenceNumber)
 	}
+}
+
+// A pause ends no call from here, however long and however quiet the relay is: how long the
+// peer waits for us is WhatsApp's to decide. A relay that is lost does end it.
+func TestMediaPauseEndsNoCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		eng, call := testEngineWithOutgoingCall()
+		ch := newFakeRelayChannel()
+		eng.connectRelay = func(context.Context, *net.UDPAddr) (relayChannel, error) { return ch, nil }
+		var terminates int
+		eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+			if node.GetChildren()[0].Tag == "terminate" {
+				terminates++
+			}
+			return nil
+		}
+		reason := ""
+		call.OnEnd(func(r string) { reason = r })
+		m := eng.calls["CID"]
+		m.callKey, m.selfLID, m.peerLID = iota32(), "111111111111111:0@lid", "222222222222222:0@lid"
+		m.relay = &relayData{
+			relayKeyASCII: []byte("key"), relayTokens: [][]byte{[]byte("token")},
+			endpoints: []relayEndpoint{{relayName: "test", addresses: []relayAddress{{ipv4: relayA, port: 3478}}}},
+		}
+		call.SetMediaPaused(true)
+		eng.maybeStartMedia("CID")
+		time.Sleep(2 * time.Minute)
+		if reason != "" || terminates != 0 || eng.lookup("CID") != m {
+			t.Fatalf("the paused call ended: %q, %d terminates", reason, terminates)
+		}
+		_ = ch.Close()
+		synctest.Wait()
+		if reason != "media_lost" || terminates != 1 {
+			t.Fatalf("after the loss of the relay: end reason %q, %d terminates", reason, terminates)
+		}
+	})
 }

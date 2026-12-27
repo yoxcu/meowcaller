@@ -3,8 +3,11 @@ package meowcaller
 import (
 	"context"
 	"errors"
+	"net"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/purpshell/meowcaller/signaling"
 	waBinary "go.mau.fi/whatsmeow/binary"
@@ -782,15 +785,12 @@ func TestEndLocallySendsNothing(t *testing.T) {
 	var reasons []string
 	call.OnEnd(func(r string) { reasons = append(reasons, r) })
 
-	// Answered here, the <accept> still waits for the caller's <mute_v2>: it is never sent.
-	eng.calls["CID"].acceptPending = true
 	if !call.EndLocally("answered on another device") {
 		t.Fatal("EndLocally of a ringing call reported false")
 	}
 	if call.EndLocally("again") { // no-op
 		t.Fatal("EndLocally of an ended call reported true")
 	}
-	eng.sendAccept("CID", peerJID(), creatorJID()) // the mute_v2 after the end: nothing
 	if got := call.State(); got != CallPhaseEnded {
 		t.Fatalf("phase = %d, want Ended", got)
 	}
@@ -820,5 +820,267 @@ func TestEndLocallyAfterAccept(t *testing.T) {
 	call.OnEnd(func(string) { ended = true })
 	if call.EndLocally("answered on another device") || ended || eng.lookup("CID") == nil {
 		t.Fatalf("EndLocally ended an accepted call (OnEnd %v, entry %v)", ended, eng.lookup("CID"))
+	}
+}
+
+// An accept that could not be sent leaves the call unanswered: Answer can be tried again.
+func TestAnswerAgainAfterAFailedAccept(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.calls["CID"].direction = CallDirectionIncoming
+	call.phase = CallPhaseRinging
+	fail, accepts := errors.New("offline"), 0
+	eng.sendCallNode = func(context.Context, waBinary.Node) error { accepts++; return fail }
+	if err := call.Answer(); !errors.Is(err, fail) || call.State() != CallPhaseRinging {
+		t.Fatalf("Answer = %v, phase %v", err, call.State())
+	}
+	fail = nil
+	if err := call.Answer(); err != nil || call.State() != CallPhaseConnecting {
+		t.Fatalf("second Answer = %v, phase %v", err, call.State())
+	}
+	if err := call.Answer(); err != nil || accepts != 2 {
+		t.Fatalf("third Answer = %v, %d accepts sent, want 2", err, accepts)
+	}
+}
+
+func TestSetMutedAnnouncesMuteState(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	if err := call.SetMuted(true); err != nil {
+		t.Fatalf("SetMuted: %v", err)
+	}
+	if !call.IsMuted() {
+		t.Fatal("call not marked muted")
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want 1", len(sent))
+	}
+	action := sent[0].GetChildren()[0]
+	if action.Tag != "mute_v2" || action.AttrGetter().String("mute-state") != "1" {
+		t.Fatalf("sent %v, want mute_v2 mute-state=1", action)
+	}
+	if to := sent[0].AttrGetter().JID("to"); to != peerJID() {
+		t.Fatalf("mute_v2 to %v, want %v", to, peerJID())
+	}
+}
+
+func TestOutgoingCallAnnouncesInitialMuteStateOnce(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	eng.markMediaFlowing(call.ID(), call)
+	if len(sent) != 0 {
+		t.Fatalf("announced mute state before the peer preaccepted: %d stanzas", len(sent))
+	}
+	eng.calls[call.ID()].peerPreaccepted = true
+	eng.announceInitialMuteState(call.ID(), call)
+	eng.markMediaFlowing(call.ID(), call)
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want exactly one initial mute_v2", len(sent))
+	}
+	if state := sent[0].GetChildren()[0].AttrGetter().String("mute-state"); state != "0" {
+		t.Fatalf("initial mute-state %q, want 0", state)
+	}
+}
+
+func TestIncomingCallDoesNotAnnounceInitialMuteState(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.calls[call.ID()].direction = CallDirectionIncoming
+	eng.calls[call.ID()].peerPreaccepted = true
+	eng.calls[call.ID()].mediaFlowing = true
+	eng.sendCallNode = func(context.Context, waBinary.Node) error {
+		t.Fatal("incoming call announced an initial mute state")
+		return nil
+	}
+	eng.announceInitialMuteState(call.ID(), call)
+}
+
+// TestSetMutedDuringInitialAnnouncementLandsLast mutes while the initial
+// mute_v2 is still being sent. The peer must see the muted state last, so the
+// unmuted initial announcement cannot overtake it.
+func TestSetMutedDuringInitialAnnouncementLandsLast(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.peerPreaccepted, m.mediaFlowing = true, true
+	var mu sync.Mutex
+	var calls int
+	var states []string
+	sending := make(chan struct{})
+	release := make(chan struct{})
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		mu.Lock()
+		calls++
+		firstCall := calls == 1
+		mu.Unlock()
+		if firstCall {
+			close(sending)
+			<-release
+		}
+		mu.Lock()
+		states = append(states, node.GetChildren()[0].AttrGetter().String("mute-state"))
+		mu.Unlock()
+		return nil
+	}
+	announced := make(chan struct{})
+	go func() {
+		eng.announceInitialMuteState(call.ID(), call)
+		close(announced)
+	}()
+	<-sending
+	muted := make(chan error, 1)
+	go func() { muted <- call.SetMuted(true) }()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	<-announced
+	if err := <-muted; err != nil {
+		t.Fatalf("SetMuted: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(states) != 2 || states[1] != "1" {
+		t.Fatalf("mute states on the wire = %v, want the muted state last", states)
+	}
+}
+
+func testEngineWithIncomingCall() (*engine, *Call) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.direction = CallDirectionIncoming
+	m.localVideo, m.remoteVideo = false, false
+	call.phase = CallPhaseRinging
+	return eng, call
+}
+
+// TestAnswerSendsAcceptAtOnce answers a 1:1 call whose caller never sent a
+// mute_v2. The accept must go out from Answer itself.
+func TestAnswerSendsAcceptAtOnce(t *testing.T) {
+	eng, call := testEngineWithIncomingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want one accept", len(sent))
+	}
+	accept := sent[0].GetChildren()[0]
+	if accept.Tag != "accept" {
+		t.Fatalf("sent <%s>, want <accept>", accept.Tag)
+	}
+	if to := sent[0].AttrGetter().JID("to"); to != peerJID() {
+		t.Fatalf("accept to %v, want %v", to, peerJID())
+	}
+	if creator := accept.AttrGetter().JID("call-creator"); creator != creatorJID() {
+		t.Fatalf("accept call-creator %v, want %v", creator, creatorJID())
+	}
+	if call.State() != CallPhaseConnecting {
+		t.Fatalf("phase = %d, want connecting", call.State())
+	}
+}
+
+// TestInboundMuteV2OnlyReportsMuteState checks that a caller's mute_v2 after
+// Answer reaches OnMuteState and sends nothing, in particular no second accept.
+func TestInboundMuteV2OnlyReportsMuteState(t *testing.T) {
+	eng, call := testEngineWithIncomingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	var states []bool
+	call.OnMuteState(func(muted bool) { states = append(states, muted) })
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	for _, state := range []string{"0", "1"} {
+		eng.onCallRaw(&waBinary.Node{
+			Tag:   "call",
+			Attrs: waBinary.Attrs{"from": peerJID(), "id": "N" + state},
+			Content: []waBinary.Node{{Tag: "mute_v2", Attrs: waBinary.Attrs{
+				"call-id": call.ID(), "call-creator": creatorJID(), "mute-state": state,
+			}}},
+		})
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want only the accept from Answer", len(sent))
+	}
+	if len(states) != 2 || states[0] || !states[1] {
+		t.Fatalf("mute states = %v, want [false true]", states)
+	}
+}
+
+func TestMediaLossEndsTheCallAndTerminatesThePeer(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.c.mediaPacketConn = func(*net.UDPAddr) (net.PacketConn, error) {
+		return nil, errors.New("relay unreachable")
+	}
+	sent := make(chan waBinary.Node, 4)
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent <- node
+		return nil
+	}
+	ended := make(chan string, 1)
+	call.OnEnd(func(reason string) { ended <- reason })
+	m := eng.calls["CID"]
+	m.callKey = iota32()
+	m.selfLID = "111111111111111:0@lid"
+	m.peerLID = "222222222222222:0@lid"
+	m.relay = &relayData{
+		relayKeyASCII: []byte("key"),
+		relayTokens:   [][]byte{[]byte("token")},
+		endpoints: []relayEndpoint{{
+			relayName: "test", authTokenID: 1,
+			addresses: []relayAddress{{ipv4: "127.0.0.1", port: 3478}},
+		}},
+	}
+
+	eng.maybeStartMedia("CID")
+
+	select {
+	case node := <-sent:
+		if len(node.GetChildren()) == 0 || node.GetChildren()[0].Tag != "terminate" {
+			t.Fatalf("sent %q after media loss, want a terminate", node.Tag)
+		}
+		if node.Attrs["to"] != peerJID() {
+			t.Fatalf("terminate addressed to %v, want the peer", node.Attrs["to"])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no terminate after the media loop failed")
+	}
+	select {
+	case reason := <-ended:
+		if reason != "media_lost" {
+			t.Fatalf("end reason = %q, want media_lost", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("call did not end after media loss")
+	}
+}
+
+func TestLocalHangupDoesNotSendAMediaLossTerminate(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var terminates int
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		if len(node.GetChildren()) > 0 && node.GetChildren()[0].Tag == "terminate" {
+			terminates++
+		}
+		return nil
+	}
+	owner := eng.calls["CID"]
+	if err := eng.hangup(call); err != nil {
+		t.Fatalf("hangup: %v", err)
+	}
+	eng.terminateAfterMediaLoss("CID", owner)
+	if terminates != 1 {
+		t.Fatalf("sent %d terminates, want only the hangup's", terminates)
 	}
 }

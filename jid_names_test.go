@@ -116,14 +116,14 @@ func jidLogScenario(t *testing.T, names jidNames) []string {
 	return strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
 }
 
-// jidLogGolden is jidLogScenario's output before WithJIDFormatter existed.
+// jidLogGolden is jidLogScenario's output without a formatter.
 var jidLogGolden = []string{
 	`{"level":"info","call_id":"CID","from":"15550000001:1@s.whatsapp.net","platform":"android","message":"peer preaccepted outgoing call"}`,
 	`{"level":"info","call_id":"CID","from":"15550000001:1@s.whatsapp.net","platform":"android","video":true,"message":"peer accepted outgoing call"}`,
-	`{"level":"info","call_id":"CID","from":"15550000001:1@s.whatsapp.net","message":"peer rejected call"}`,
+	`{"level":"info","call_id":"CID","from":"15550000001:1@s.whatsapp.net","reason":"","ends_call":true,"message":"reject received"}`,
 	`{"level":"info","call_id":"GROUP","from":"15550000001:1@s.whatsapp.net","message":"participant accepted group call"}`,
 	`{"level":"debug","call_id":"GROUP","has_group_epoch":false,"group_epoch_bytes":0,"has_group_update":false,"has_group_relay":false,"message":"group media prerequisites incomplete"}`,
-	`{"level":"info","call_id":"GROUP","from":"15550000001:1@s.whatsapp.net","message":"group participant rejected call; the call goes on"}`,
+	`{"level":"info","call_id":"GROUP","from":"15550000001:1@s.whatsapp.net","reason":"","ends_call":false,"message":"reject received"}`,
 	`{"level":"debug","call_id":"CID","peer_jid":"15550000001:1@s.whatsapp.net","direction":"outgoing","message":"call session created"}`,
 	`{"level":"debug","call_id":"CID","peer_jid":"15550000001:1@s.whatsapp.net","direction":"incoming","message":"call session created"}`,
 	`{"level":"debug","self_jid":"100000000000001:3@lid","peer_jid":"15550000001:1@s.whatsapp.net","ssrc":7,"samples_per_packet":960,"warp_mi_tag_len":4,"message":"media pipeline initialized"}`,
@@ -202,7 +202,9 @@ var jidFormattedSites = map[string]int{
 	"engine.go onPreAccept: e.c.names.jid(ev.From)":                                   1,
 	"engine.go onAccept: e.c.names.jid(ev.From)":                                      2,
 	"engine.go onAccept: e.c.names.text(answeringPeer)":                               2,
-	"engine.go onReject: e.c.names.jid(ev.From)":                                      2,
+	"engine.go onReject: e.c.names.jid(ev.From)":                                      1,
+	"engine.go dismissOtherCalleeDevices: e.c.names.jid(answerer)":                    1,
+	"engine.go dismissOtherCalleeDevices: e.c.names.jid(dev)":                         2,
 	"engine.go parseCallTarget: names.text(target)":                                   1,
 	"engine.go resolvePeerLID: names.user(jid)":                                       2,
 	"engine_group_api.go discoverTargetDevices: e.c.names.jid(target)":                1,

@@ -52,8 +52,8 @@ type ParticipantAudioFrame struct {
 	PID           uint32
 	HasPID        bool
 	SSRC          uint32
-	// SequenceNumber and RTPTimestamp (16 kHz) are the sender's. Packets are delivered as
-	// they arrive, late and repeated ones too.
+	// SequenceNumber and RTPTimestamp (16 kHz) are the sender's. Packets come in order, with
+	// gaps: one that arrives late or again is dropped.
 	SequenceNumber uint16
 	RTPTimestamp   uint32
 	PCM            []float32

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/stun"
@@ -121,5 +122,79 @@ func TestConnectedRemoteParticipantPIDsExcludesSelfAndInactive(t *testing.T) {
 	got := connectedRemoteParticipantPIDs(update, rtp.FormatE2ESrtpParticipantID(self.String()))
 	if len(got) != 1 || got[0] != 22 {
 		t.Fatalf("connected remote PIDs = %v, want [22]", got)
+	}
+}
+
+func TestRelayLinkCarriesTheLoopOverToAReplacementChannel(t *testing.T) {
+	oldCh, newCh := newFakeRelayChannel(), newFakeRelayChannel()
+	oldEndpoint := &relayEndpoint{relayName: "old"}
+	newEndpoint := &relayEndpoint{relayName: "new"}
+	link := newRelayLink(oldCh, oldEndpoint)
+
+	received := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 16)
+		n, err := link.Recv(buf)
+		if err != nil {
+			received <- "error: " + err.Error()
+			return
+		}
+		received <- string(buf[:n])
+	}()
+	if err := link.replace(newCh, newEndpoint); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	newCh.toUs <- []byte("from-new")
+	select {
+	case got := <-received:
+		if got != "from-new" {
+			t.Fatalf("reader got %q across the swap, want the new channel's packet", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reader stalled on the retired channel")
+	}
+	if _, err := link.Send([]byte("x")); err != nil {
+		t.Fatalf("send after swap: %v", err)
+	}
+	if len(oldCh.sent) != 0 || len(newCh.sent) != 1 {
+		t.Fatalf("sent old=%d new=%d, want 0 and 1", len(oldCh.sent), len(newCh.sent))
+	}
+	if link.Endpoint() != newEndpoint {
+		t.Fatal("link still names the retired endpoint")
+	}
+
+	link.close(nil)
+	if _, err := link.Recv(make([]byte, 4)); err == nil {
+		t.Fatal("a closed link kept reading")
+	}
+	if err := link.replace(newFakeRelayChannel(), oldEndpoint); err == nil {
+		t.Fatal("a closed link accepted a replacement")
+	}
+}
+
+func TestGroupRelayMigrationTargetFollowsAMovedRelay(t *testing.T) {
+	current := &relayEndpoint{
+		relayName: "fra1c01", authTokenID: 1,
+		addresses: []relayAddress{{ipv4: "157.240.17.62", port: 3478}},
+	}
+	same := &groupCallRelay{
+		TransactionID: 2, Key: []byte("key"), Tokens: [][]byte{[]byte("token")},
+		Endpoints: []groupCallRelayEndpoint{{
+			RelayName: "fra1c01", AuthTokenID: 1, IPv4: "157.240.17.62", Port: 3478,
+		}},
+	}
+	if target, err := same.moveTarget(current); err != nil || target != nil {
+		t.Fatalf("unchanged relay gave target %+v, err %v", target, err)
+	}
+	moved := &groupCallRelay{
+		TransactionID: 17, Key: []byte("key"), Tokens: [][]byte{[]byte("token")},
+		Endpoints: []groupCallRelayEndpoint{{
+			RelayName: "ams2c03", AuthTokenID: 1, IPv4: "31.13.64.9", Port: 3480,
+		}},
+	}
+	target, err := moved.moveTarget(current)
+	if err != nil || target == nil || target.relayName != "ams2c03" ||
+		target.addresses[0].ipv4 != "31.13.64.9" || target.addresses[0].port != 3480 {
+		t.Fatalf("moved relay gave target %+v, err %v", target, err)
 	}
 }

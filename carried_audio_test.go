@@ -273,16 +273,3 @@ func TestCarriedAudioAdvancesRollover(t *testing.T) {
 		t.Error("a packet from before the stream's start was accepted")
 	}
 }
-
-func TestSequenceWindow(t *testing.T) {
-	var w sequenceWindow
-	for _, c := range []struct {
-		seq uint16
-		new bool
-	}{{65530, true}, {65530, false}, {65534, true}, {65532, true}, {65532, false}, {3, true}, {65534, false}, {2, true},
-		{200, true}, {3, true}, {200, true}, {137, true}, {137, false}} {
-		if got := w.take(c.seq); got != c.new {
-			t.Fatalf("take(%d) = %t, want %t", c.seq, got, c.new)
-		}
-	}
-}

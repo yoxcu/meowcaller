@@ -177,7 +177,7 @@ const GroupKeyOurs = "ours"
 type GroupStep struct {
 	At   time.Time
 	Kind string
-	// Source is the stanza of a relay (offer, ack or group_update), and for a key the
+	// Source is the stanza of a relay (offer, ack, join or group_update), and for a key the
 	// device that made it, as the logs name it, or GroupKeyOurs.
 	Source        string
 	TransactionID uint32

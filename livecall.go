@@ -21,17 +21,22 @@ type Call struct {
 	// told to WhatsApp, and so is leaving it once we accepted it (engine.terminate).
 	groupInvite bool
 
-	mu                        sync.Mutex
-	phase                     CallPhase
-	player                    *Player
-	sink                      AudioSink
-	onReady                   func()
-	onEnd                     func(reason string)
-	onState                   func(CallPhase)
-	onPeerAccept              func()
-	peerAccepted              bool
-	acceptNotified            bool
-	onMuteState               func(muted bool)
+	mu             sync.Mutex
+	phase          CallPhase
+	player         *Player
+	sink           AudioSink
+	onReady        func()
+	onEnd          func(reason string)
+	onState        func(CallPhase)
+	onPeerAccept   func()
+	peerAccepted   bool
+	acceptNotified bool
+	onMuteState    func(muted bool)
+	localMuted     bool
+	muteAnnounced  bool
+	// muteSendMu orders this side's mute_v2 sends, so the initial announcement
+	// cannot overtake a later SetMuted on the wire.
+	muteSendMu                sync.Mutex
 	videoSink                 VideoSink
 	onVideoState              func(VideoState)
 	onVideoKeyframeRequest    func()
@@ -308,15 +313,14 @@ func (c *Call) Hangup() error { return c.eng.hangup(c) }
 // and fires OnEnd with reason, as a terminate from the peer would, but sends nothing to
 // WhatsApp (Hangup sends a terminate, Reject a reject). It is for an incoming call that
 // another device of the same account answered while it rang here: a stanza from this
-// device could end the call on the device that took it. After Answer it still ends the
-// call while the <accept> waits for the caller's <mute_v2> (and that accept is then
-// never sent); once this device sent its <accept> the call is answered here, and
-// EndLocally does nothing. It reports whether it ended the call: false also once the
-// call ended.
+// device could end the call on the device that took it. Once Answer sent our <accept> the
+// call is answered here, and EndLocally does nothing. It reports whether it ended the
+// call: false also once the call ended.
 func (c *Call) EndLocally(reason string) bool { return c.eng.endLocally(c.id, reason) }
 
 // StartVideo requests an audio-to-video upgrade. Outbound video remains gated until
-// the peer acknowledges the transition with state 4 or state 1.
+// the peer acknowledges the transition with state 4 or state 1. A group call knows no
+// upgrade: in a video one this is SetVideoEnabled(true), in an audio one an error.
 func (c *Call) StartVideo() error {
 	return c.eng.transitionVideo(c.id, signaling.VideoStateUpgradeRequestV2)
 }
@@ -872,6 +876,37 @@ func (c *Call) OnMuteState(fn func(muted bool)) {
 	c.mu.Lock()
 	c.onMuteState = fn
 	c.mu.Unlock()
+}
+
+// SetMuted mutes or unmutes this side's microphone. While muted the call sends
+// silence instead of the Player's audio, and the new state is announced to the
+// peer with a mute_v2 stanza.
+func (c *Call) SetMuted(muted bool) error {
+	c.muteSendMu.Lock()
+	defer c.muteSendMu.Unlock()
+	c.mu.Lock()
+	c.localMuted = muted
+	c.mu.Unlock()
+	return c.eng.sendMuteState(c.id, muted)
+}
+
+// IsMuted reports whether this side's microphone is muted with SetMuted.
+func (c *Call) IsMuted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.localMuted
+}
+
+// claimInitialMuteAnnouncement returns the current local mute state and true the
+// first time it is called for this call, false afterwards.
+func (c *Call) claimInitialMuteAnnouncement() (bool, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.muteAnnounced {
+		return c.localMuted, false
+	}
+	c.muteAnnounced = true
+	return c.localMuted, true
 }
 
 // onMuteStateFn returns the Call's remote mute-state callback under its lock.
