@@ -39,6 +39,8 @@ type unprotectedParticipantMedia struct {
 	HasPID        bool
 	Header        rtp.RtpHeader
 	Payload       []byte
+	// Received is rtp.ReceivedPayloadLen of a video packet.
+	Received int
 	// Audio is the voice packet of the same participant this packet carried, if any; Payload
 	// is without it.
 	Audio    *decodedParticipantAudio
@@ -811,6 +813,7 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bo
 	if !ok {
 		return unprotectedParticipantMedia{}, false
 	}
+	received := rtp.ReceivedPayloadLen(packet, payload)
 	var audio *decodedParticipantAudio
 	if rest, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil && !multiParty {
 		r.carriedUnread.Do(func() {
@@ -820,7 +823,7 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bo
 		payload, audio = rest, receiver.decodeCarried(carried)
 	}
 	media := receiver.unprotectedMedia(authenticatedHeader, payload)
-	media.Audio = audio
+	media.Audio, media.Received = audio, received
 	return media, true
 }
 
@@ -849,16 +852,38 @@ func (r *participantReceiveRegistry) unreadable(header rtp.RtpHeader) (pid uint3
 
 // UnprotectAuxiliary returns the audio carried by a packet of a participant's stream that
 // is read for nothing else, such as video FEC. Not for a 1:1 call, as UnprotectVideo.
-func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) *decodedParticipantAudio {
+func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) (audio *decodedParticipantAudio) {
+	r.auxiliary(packet, func(receiver *participantAudioReceiver, payload []byte) {
+		if _, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil {
+			audio = receiver.decodeCarried(carried)
+		}
+	})
+	return audio
+}
+
+// VideoRepair returns what a video FEC packet adds to the received bytes of the stream it
+// protects, ssrc; ok is false if it is none we can authenticate. Nothing is repaired.
+func (r *participantReceiveRegistry) VideoRepair(packet []byte) (ssrc uint32, received int, ok bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5c6f40166eec139569708e9583bccb90d82011a4/wacore/src/voip/engine.rs#L3838-L3916
+	r.auxiliary(packet, func(_ *participantAudioReceiver, payload []byte) {
+		ssrc, ok = rtp.VideoFECStream(payload)
+		received = rtp.ReceivedPayloadLen(packet, payload)
+	})
+	return ssrc, received, ok
+}
+
+// auxiliary calls read, under the locks, with the decrypted payload of an authenticated packet
+// of a participant's stream other than those with a pipeline of their own.
+func (r *participantReceiveRegistry) auxiliary(packet []byte, read func(receiver *participantAudioReceiver, payload []byte)) {
 	header, ok := rtp.ParseRtpHeader(packet)
 	if !ok {
-		return nil
+		return
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	receiver := r.bySRTCPSSRC[header.Ssrc]
 	if receiver == nil {
-		return nil
+		return
 	}
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
@@ -868,16 +893,13 @@ func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) *decodedP
 	}
 	_, payload, ok := receiver.pipe.unprotect(packet, roc)
 	if !ok {
-		return nil
+		return
 	}
 	if receiver.auxiliaryROC == nil {
 		receiver.auxiliaryROC = make(map[uint32]*srtp.RecvRocTracker)
 	}
 	receiver.auxiliaryROC[header.Ssrc] = roc
-	if _, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil {
-		return receiver.decodeCarried(carried)
-	}
-	return nil
+	read(receiver, payload)
 }
 
 // decodeCarried decodes the audio packet carried by an authenticated packet of r's other

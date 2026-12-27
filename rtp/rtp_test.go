@@ -313,6 +313,7 @@ func TestWhatsappSenderReportCarriesReceptionState(t *testing.T) {
 		Ssrc: 0x33334444, FractionLost: 5, CumulativeLost: -2,
 		ExtendedHighestSequence: 91, Jitter: 7,
 		LastSenderReport: 8, DelaySinceLastSenderReport: 9,
+		BytesReceived: 0x01020304, ReceiveRateBps: 0x05060708,
 	}
 	compound := BuildSenderReportWithSdesAndReception(0x11112222, &stats, 1700000000000, &cname, report, true)
 	if len(compound) != 108 {
@@ -324,8 +325,8 @@ func TestWhatsappSenderReportCarriesReceptionState(t *testing.T) {
 	if got := binary.BigEndian.Uint32(compound[28:32]); got != report.Ssrc {
 		t.Fatalf("reported SSRC = %#x, want %#x", got, report.Ssrc)
 	}
-	if !bytes.Equal(compound[52:76], make([]byte, 24)) {
-		t.Fatalf("WhatsApp report extension is not zero-filled: %x", compound[52:76])
+	if want := mustHex(t, "010203040000000000000000000000000000000005060708"); !bytes.Equal(compound[52:76], want) {
+		t.Fatalf("WhatsApp report extension = %x, want %x", compound[52:76], want)
 	}
 	if got := compound[76:80]; !bytes.Equal(got, []byte{0x91, RtcpPtSdes, 0, 7}) {
 		t.Fatalf("SDES header = %x, want 91ca0007", got)
@@ -335,7 +336,7 @@ func TestWhatsappSenderReportCarriesReceptionState(t *testing.T) {
 // Who has sent nothing reports with a Receiver Report: the same behind another head.
 func TestReceiverReportForms(t *testing.T) {
 	cname := BuildWhatsappRtcpCname([12]byte{1, 2, 3})
-	report := &RtcpReceptionReport{Ssrc: 0x33334444, FractionLost: 5}
+	report := &RtcpReceptionReport{Ssrc: 0x33334444, FractionLost: 5, BytesReceived: 6, ReceiveRateBps: 7}
 	sr := BuildSenderReportWithSdesAndReception(0x11112222, &RtcpSenderStats{}, 0, &cname, report, true)
 	rr := BuildSenderReportWithSdesAndReception(0x11112222, nil, 0, &cname, report, true)
 	if want := append([]byte{0x91, RtcpPtRr, 0, 13, 0x11, 0x11, 0x22, 0x22}, sr[28:]...); !bytes.Equal(rr, want) {
@@ -396,6 +397,77 @@ func TestRtcpReceptionStatsTrackLossWrapAndSenderReport(t *testing.T) {
 	}
 	if report.LastSenderReport != 0x33445566 || report.DelaySinceLastSenderReport != 32768 {
 		t.Fatalf("LSR/DLSR = (%#x, %d), want (0x33445566, 32768)", report.LastSenderReport, report.DelaySinceLastSenderReport)
+	}
+}
+
+// The rate is measured over its own window, not the interval of the reports; the byte arrivals
+// and rates are WhatsApp Web's (https://github.com/oxidezap/whatsapp-rust/pull/2402).
+func TestReceptionReportStatesBytesAndRate(t *testing.T) {
+	var reception RtcpReceptionStats
+	receive := func(sequence uint16, bytes int, at uint64) {
+		reception.Observe(1, sequence, 0, at, 90000)
+		reception.CountPayload(1, bytes, at)
+	}
+	check := func(at uint64, bytes, rate uint32) {
+		t.Helper()
+		if r := reception.Report(at); r.BytesReceived != bytes || r.ReceiveRateBps != rate {
+			t.Errorf("at %d ms: %d bytes, %d bit/s, want %d and %d", at, r.BytesReceived, r.ReceiveRateBps, bytes, rate)
+		}
+	}
+	reception.CountPayload(1, 50, 0) // no such stream yet
+	receive(1, 101, 100)
+	check(100, 101, 0)
+	receive(2, 101, 200)
+	reception.CountPayload(2, 50000, 200) // another stream's
+	check(1501, 202, 576)
+	check(3001, 202, 278)
+	receive(3, 101, 7401)
+	check(7501, 303, 218)
+
+	receive(4, 1<<32-1-303, 8500)
+	receive(5, 125, 9000)
+	receive(6, 125, 9600)
+	check(9600, 249, 1818) // since 8500: 2^32 is passed on the way
+
+	reception.Observe(2, 1, 0, 9700, 90000)
+	reception.CountPayload(2, 10, 9700)
+	check(9700, 10, 0)
+}
+
+// Neither carried audio nor padding is a stream's own payload.
+func TestReceivedPayloadLen(t *testing.T) {
+	carrier := []byte{0xb0, 97, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0xbe, 0xde, 0, 1, 0x71, 0, 7, 0}
+	for _, tc := range []struct {
+		packet, payload []byte
+		want            int
+	}{
+		{carrier, append([]byte{0x41, 1, 2, 3, 0, 0, 3}, make([]byte, 13)...), 4},
+		{[]byte{0xa0}, []byte{1, 2, 0, 2}, 2},
+		{[]byte{0x80}, []byte{1, 2, 0, 2}, 4},
+		{[]byte{0xa0}, nil, 0},
+		{[]byte{0xa0}, []byte{9}, 1},
+	} {
+		if got := ReceivedPayloadLen(tc.packet, tc.payload); got != tc.want {
+			t.Errorf("%x with %x: %d bytes, want %d", tc.packet, tc.payload, got, tc.want)
+		}
+	}
+}
+
+func TestVideoFECStream(t *testing.T) {
+	// The header of an iPhone's repair packet, as whatsapp-rust's fec.rs has it.
+	repair := mustHex(t, "00e100000007fc5601000000010203040009ff00")
+	if ssrc, ok := VideoFECStream(repair); !ok || ssrc != 0x01020304 {
+		t.Errorf("stream %#x (%t), want 0x1020304", ssrc, ok)
+	}
+	if _, ok := VideoFECStream(repair[:19]); ok {
+		t.Error("a short header was read")
+	}
+	for i, b := range map[int]byte{0: 0x80, 8: 2} { // a retransmission, two streams
+		other := bytes.Clone(repair)
+		other[i] = b
+		if _, ok := VideoFECStream(other); ok {
+			t.Errorf("a header with byte %d = %#x was read", i, b)
+		}
 	}
 }
 

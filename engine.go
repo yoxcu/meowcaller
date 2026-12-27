@@ -121,6 +121,7 @@ type engineCall struct {
 	localVideo        bool         // this client is sending, or has requested to send, video
 	remoteVideo       bool         // the peer is sending video to this client
 	videoGate         bool         // outbound upgrade is waiting for peer acceptance
+	peerCameraOff     bool         // the peer's last stanza about its camera said off
 	peerVideoUpgrade  bool         // the peer's inbound upgrade is waiting for local acceptance
 	videoTx           *videoSender // video send pipeline, live while media runs
 	appDataTx         *appDataSender
@@ -1483,8 +1484,10 @@ func (e *engine) onVideoStanza(v *waBinary.Node, from types.JID) {
 	switch state {
 	case signaling.VideoStateUpgradeRequest, signaling.VideoStateUpgradeRequestV2:
 		m.peerVideoUpgrade = true
+		m.peerCameraOff = false // it may be the only word of a camera that is on again
 	case signaling.VideoStateEnabled:
 		m.remoteVideo = true
+		m.peerCameraOff = false
 		if m.localVideo && m.videoGate {
 			m.videoGate = false
 			enableSender = true
@@ -1492,7 +1495,9 @@ func (e *engine) onVideoStanza(v *waBinary.Node, from types.JID) {
 		}
 	case signaling.VideoStateDisabled, signaling.VideoStateStopped:
 		m.remoteVideo = false
+		m.peerCameraOff = true
 	case signaling.VideoStateUpgradeAccept:
+		m.peerCameraOff = false
 		if !m.multiParty() { // no one member of a group call turns our camera on for all
 			m.localVideo = true
 			m.videoGate = false

@@ -2,6 +2,7 @@ package rtp
 
 import (
 	"encoding/binary"
+	"math"
 	"sync"
 
 	"github.com/rs/zerolog"
@@ -65,8 +66,8 @@ type RtcpSenderStats struct {
 	RtpTimestamp uint32
 }
 
-// RtcpReceptionReport is the RFC 3550 receive-stream state carried in a Sender
-// Report. WhatsApp appends 24 bytes of transport statistics after this block.
+// RtcpReceptionReport is the RFC 3550 receive-stream state carried in a Sender or Receiver
+// Report, and what the 24 bytes say that WhatsApp appends to the block in a 1:1 call.
 type RtcpReceptionReport struct {
 	Ssrc                       uint32
 	FractionLost               uint8
@@ -75,6 +76,10 @@ type RtcpReceptionReport struct {
 	Jitter                     uint32
 	LastSenderReport           uint32
 	DelaySinceLastSenderReport uint32
+	// BytesReceived are the stream's payload bytes so far, modulo 2^32, and ReceiveRateBps its
+	// current rate in bit/s, 0 until there is one (RtcpReceptionStats.CountPayload).
+	BytesReceived  uint32
+	ReceiveRateBps uint32
 }
 
 // RTCPGroupReportExtension is the opaque eight-byte suffix on one native group
@@ -102,7 +107,20 @@ type RtcpReceptionStats struct {
 	lastSenderReport     uint32
 	lastSenderReportAtMs uint64
 	hasSenderReport      bool
+	payloadBytes         uint64
+	newest, before       payloadSample // the two latest samples of payloadBytes
 }
+
+// payloadSample is a stream's payload byte count at atMs; the zero value is none.
+type payloadSample struct {
+	bytes uint64
+	atMs  uint64
+	taken bool
+}
+
+// receiveRateWindowMs is the receive rate's own window, whatever the interval of the reports:
+// the samples are at least this far apart.
+const receiveRateWindowMs = 1000
 
 // Observe records one authenticated inbound RTP packet.
 func (s *RtcpReceptionStats) Observe(ssrc uint32, sequence uint16, rtpTimestamp uint32, arrivalMs uint64, clockRate uint32) {
@@ -116,6 +134,8 @@ func (s *RtcpReceptionStats) Observe(ssrc uint32, sequence uint16, rtpTimestamp 
 		s.jitterQ4 = 0
 		s.lastSenderReport = 0
 		s.hasSenderReport = false
+		s.payloadBytes = 0
+		s.newest, s.before = payloadSample{}, payloadSample{}
 		s.ssrc = ssrc
 		s.hasSsrc = true
 		s.baseSequence = sequence
@@ -151,6 +171,43 @@ func (s *RtcpReceptionStats) Observe(ssrc uint32, sequence uint16, rtpTimestamp 
 	s.transit = transit
 	s.hasTransit = true
 }
+
+// CountPayload counts bytes of received payload (ReceivedPayloadLen) for the stream ssrc that
+// Observe tracks, and drops those of any other: each of its own packets', and each repair
+// packet's that protects it. A stream nothing is counted for reports zeros, the native
+// "unavailable".
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5c6f40166eec139569708e9583bccb90d82011a4/wacore/src/voip/rtcp.rs#L610-L626
+func (s *RtcpReceptionStats) CountPayload(ssrc uint32, bytes int, arrivalMs uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasSsrc || s.ssrc != ssrc {
+		return
+	}
+	s.payloadBytes += uint64(bytes)
+	if s.newest.taken && since(arrivalMs, s.newest.atMs) <= receiveRateWindowMs {
+		return
+	}
+	s.before = s.newest
+	s.newest = payloadSample{bytes: s.payloadBytes, atMs: arrivalMs, taken: true}
+}
+
+// receiveRateBps is the rate since the newest sample, or since the one before while the newest
+// is younger than the window; 0 if that is not yet half a window. s.mu must be held.
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5c6f40166eec139569708e9583bccb90d82011a4/wacore/src/voip/rtcp.rs#L488-L508
+func (s *RtcpReceptionStats) receiveRateBps(nowMs uint64) uint32 {
+	from := s.newest
+	if s.before.taken && since(nowMs, from.atMs) < receiveRateWindowMs {
+		from = s.before
+	}
+	elapsed := since(nowMs, from.atMs)
+	if !from.taken || elapsed <= receiveRateWindowMs/2 {
+		return 0
+	}
+	return uint32(min((s.payloadBytes-from.bytes)*8000/elapsed, math.MaxUint32))
+}
+
+// since is nowMs-atMs, 0 if the clock went back.
+func since(nowMs, atMs uint64) uint64 { return nowMs - min(nowMs, atMs) }
 
 // ObserveSenderReport records the compact NTP timestamp needed for LSR/DLSR.
 func (s *RtcpReceptionStats) ObserveSenderReport(senderSsrc, ntpSeconds, ntpFraction uint32, arrivalMs uint64) {
@@ -194,11 +251,7 @@ func (s *RtcpReceptionStats) Report(nowMs uint64) *RtcpReceptionReport {
 	}
 	var dlsr uint32
 	if s.hasSenderReport {
-		elapsed := nowMs - s.lastSenderReportAtMs
-		if nowMs < s.lastSenderReportAtMs {
-			elapsed = 0
-		}
-		value := elapsed * 65_536 / 1000
+		value := since(nowMs, s.lastSenderReportAtMs) * 65_536 / 1000
 		if value > uint64(^uint32(0)) {
 			value = uint64(^uint32(0))
 		}
@@ -213,6 +266,7 @@ func (s *RtcpReceptionStats) Report(nowMs uint64) *RtcpReceptionReport {
 		ExtendedHighestSequence: s.sequenceCycles | uint32(s.maxSequence),
 		Jitter:                  uint32(jitter),
 		LastSenderReport:        s.lastSenderReport, DelaySinceLastSenderReport: dlsr,
+		BytesReceived: uint32(s.payloadBytes), ReceiveRateBps: s.receiveRateBps(nowMs),
 	}
 }
 
@@ -327,10 +381,11 @@ func BuildSenderReportWithSdes(localSsrc uint32, stats *RtcpSenderStats, nowMs u
 }
 
 // BuildSenderReportWithSdesAndReception builds WhatsApp's native 1:1 compound
-// report. Its receive block is the RFC 3550 layout followed by 24 zero-valued
-// transport/BWE fields, matching the native unavailable-value representation. Without stats,
-// from who has sent no RTP, it is the Receiver Report form (reportHead).
-// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/c39e654b/wacore/src/voip/rtcp.rs#L1199-L1223
+// report. Its receive block is the RFC 3550 layout followed by six words of transport
+// statistics: the first is the bytes received, the sixth the receive rate, and the others stay
+// zero, the native unavailable value, as their meaning is not known. Without stats, from who
+// has sent no RTP, it is the Receiver Report form (reportHead).
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5c6f40166eec139569708e9583bccb90d82011a4/wacore/src/voip/rtcp.rs#L1077-L1224
 // Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d37b1756d05fb34c9b6c2410c48dd20d27394929/wacore/src/voip/rtcp.rs#L461-L583
 func BuildSenderReportWithSdesAndReception(localSsrc uint32, stats *RtcpSenderStats, nowMs uint64, cname *[WhatsappRtcpCnameLen]byte, report *RtcpReceptionReport, profileExtension bool) []byte {
 	out := reportHead(localSsrc, stats, nowMs)
@@ -341,7 +396,10 @@ func BuildSenderReportWithSdesAndReception(localSsrc uint32, stats *RtcpSenderSt
 	if report != nil {
 		out[0] |= 1
 		out = appendReceptionReport(out, report)
-		out = append(out, make([]byte, 24)...)
+		var extension [24]byte
+		binary.BigEndian.PutUint32(extension[:4], report.BytesReceived)
+		binary.BigEndian.PutUint32(extension[20:], report.ReceiveRateBps)
+		out = append(out, extension[:]...)
 		binary.BigEndian.PutUint16(out[2:4], uint16(len(out)/4-1))
 	}
 	out = append(out, sdes[:]...)

@@ -252,13 +252,35 @@ func SplitCarriedAudio(packet, payload []byte) (media, audio []byte) {
 	if offset == 0 || offset >= len(payload) {
 		return payload, nil
 	}
-	media, audio = payload[:offset], payload[offset:]
-	if packet[0]&0x20 != 0 {
-		if padding := int(media[offset-1]); padding != 0 && padding <= offset {
-			media = media[:offset-padding]
+	return payload[:ReceivedPayloadLen(packet, payload)], payload[offset:]
+}
+
+// ReceivedPayloadLen is how many bytes of packet's decrypted payload are its own stream's, as
+// reception reports count them: neither carried audio, which is another stream's, nor RTP
+// padding. Header, extension and authentication tag are no payload.
+func ReceivedPayloadLen(packet, payload []byte) int {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5c6f40166eec139569708e9583bccb90d82011a4/wacore/src/voip/rtp.rs#L424-L442
+	end := len(payload)
+	if offset := carriedAudioOffset(packet); offset > 0 && offset < end {
+		end = offset
+	}
+	if end > 0 && packet[0]&0x20 != 0 {
+		if padding := int(payload[end-1]); padding <= end {
+			end -= padding
 		}
 	}
-	return media, audio
+	return end
+}
+
+// VideoFECStream is the SSRC of the video stream that a FlexFEC-03 repair packet protects, from
+// its decrypted payload; ok is false for anything but a repair of exactly one stream.
+func VideoFECStream(payload []byte) (ssrc uint32, ok bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5c6f40166eec139569708e9583bccb90d82011a4/wacore/src/voip/fec.rs#L140-L200
+	const fixedLen, streamLen, maskLen = 12, 6, 2
+	if len(payload) < fixedLen+streamLen+maskLen || payload[0]&0xc0 != 0 || payload[8] != 1 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(payload[fixedLen:]), true
 }
 
 func carriedAudioOffset(packet []byte) int {

@@ -291,8 +291,11 @@ func TestVideoReportsWithoutOurCamera(t *testing.T) {
 	}
 }
 
-// A 1:1 call stays without them also after its roster, which makes it a group call by name only.
-func TestNoVideoReportsInDirectCall(t *testing.T) {
+// A 1:1 call, also one with a roster, which makes it a group call by name only: the peer gets
+// one report each interval on its video, with what we received of it, repairs included. It is a
+// Sender Report while we send video and else a Receiver Report, and there is none before the
+// peer's first video packet nor while its camera is off.
+func TestVideoReportsInDirectCall(t *testing.T) {
 	gt := newGroupVideoTest(t)
 	gt.eng.mu.Lock()
 	gt.eng.calls["CID"].group = false
@@ -301,17 +304,94 @@ func TestNoVideoReportsInDirectCall(t *testing.T) {
 	if gt.eng.multiParty("CID") {
 		t.Fatal("the call has more than one member")
 	}
-	for range 5 { // two ticks, as above
+	repairs := newTestCamera(t, gt.self, gt.member, 3)
+	received := uint32(0)
+	picture := func() {
 		gt.receive(gt.a.picture(97, true)...)
-		_, control := gt.sent(700 * time.Millisecond)
-		for _, plain := range control {
-			if from, _ := rtp.ParseRtcpSenderSsrc(plain); from == gt.ours {
-				t.Fatalf("a packet of type %d from our camera, which is off", plain[1])
+		received += 3 * 4
+	}
+	repair := func() {
+		repairs.seq++
+		payload := append(binary.BigEndian.AppendUint32(
+			[]byte{0x10, 0x61, 3, 0xe3, 0, 0, 0, 0, 1, 0, 0, 0}, gt.a.ssrc), 0, 1, 0xff, 0, 0xaa, 0xbb)
+		packet, err := repairs.pipe.ProtectRTP(&rtp.RtpHeader{
+			PayloadType: rtp.RtpPayloadTypeVideoFEC, SequenceNumber: repairs.seq, Ssrc: repairs.ssrc}, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gt.receive(packet)
+		received += uint32(len(payload))
+	}
+	ours := func() { _ = gt.call.SendVideo(testIDR) }
+
+	// reports runs the call for two intervals and returns the types of our video reports.
+	var last time.Time
+	reports := func(steps ...func()) (kinds []uint8) {
+		t.Helper()
+		for end := time.Now().Add(3100 * time.Millisecond); time.Now().Before(end); {
+			for _, step := range steps {
+				step()
+			}
+			_, control := gt.sent(100 * time.Millisecond)
+			for _, plain := range control {
+				if from, _ := rtp.ParseRtcpSenderSsrc(plain); from != gt.ours || rtp.RtcpRequestsKeyframe(plain, gt.a.ssrc) {
+					continue
+				}
+				if since := time.Since(last); since < time.Second {
+					t.Fatalf("a second report after %v", since)
+				}
+				last = time.Now()
+				kinds = append(kinds, plain[1])
+				head := map[uint8]int{rtp.RtcpPtRr: 8, rtp.RtcpPtSr: 28}[plain[1]]
+				if plain[0] != 0x91 || len(plain) != head+48+32 || plain[head+48+1] != rtp.RtcpPtSdes {
+					t.Fatalf("a report in another form than a 1:1 call's: %x", plain)
+				}
+				block := plain[head:]
+				if got := binary.BigEndian.Uint32(block); got != gt.a.ssrc {
+					t.Fatalf("a report about %d, want %d", got, gt.a.ssrc)
+				}
+				told, ok := gt.call.VideoReport()
+				if !ok || told.BytesReceived != binary.BigEndian.Uint32(block[24:]) ||
+					told.ReceiveRateBps != binary.BigEndian.Uint32(block[44:]) || told.FractionLost != block[4] {
+					t.Errorf("the caller is told %+v (%t), the peer %x", told, ok, block[:48])
+				}
+				if told.BytesReceived == 0 || told.BytesReceived > received || told.BytesReceived+100 < received {
+					t.Errorf("%d bytes reported of %d sent", told.BytesReceived, received)
+				}
 			}
 		}
+		return kinds
 	}
-	if gt.shown()[gt.a.device] != 5 {
-		t.Error("the peer's camera did not arrive")
+	camera := func(state int) { gt.eng.onVideoStanza(videoStateNode(state), types.EmptyJID) }
+	silent := func(when string) {
+		t.Helper()
+		if kinds := reports(); len(kinds) != 0 {
+			t.Errorf("reports %v %s", kinds, when)
+		}
+		if _, ok := gt.call.VideoReport(); ok {
+			t.Errorf("the caller is told of a report %s", when)
+		}
+	}
+	const sr, rr = rtp.RtcpPtSr, rtp.RtcpPtRr
+
+	silent("before the peer's first video packet")
+	if kinds := reports(picture, repair); len(kinds) < 2 || slices.Contains(kinds, sr) {
+		t.Errorf("reports %v with our camera off, want %d only", kinds, rr)
+	}
+	if told, _ := gt.call.VideoReport(); told.ReceiveRateBps == 0 {
+		t.Error("no receive rate after two intervals")
+	}
+	if kinds := reports(picture, ours); len(kinds) < 2 || slices.Contains(kinds, rr) {
+		t.Errorf("reports %v with our camera on, want %d only", kinds, sr)
+	}
+	if kinds := reports(picture); len(kinds) < 2 || slices.Contains(kinds[1:], sr) {
+		t.Errorf("reports %v after our camera went off, want %d from the second on", kinds, rr)
+	}
+	camera(signaling.VideoStateStopped)
+	silent("while the peer's camera is off")
+	camera(signaling.VideoStateUpgradeRequestV2)
+	if kinds := reports(picture); len(kinds) < 2 {
+		t.Errorf("reports %v after the peer's camera came on again", kinds)
 	}
 }
 

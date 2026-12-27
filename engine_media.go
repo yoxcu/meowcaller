@@ -794,6 +794,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		ticker := time.NewTicker(1500 * time.Millisecond)
 		defer ticker.Stop()
 		var sent uint64
+		var videoReported uint32 // our video packets as of the last report
 		for {
 			select {
 			case <-ctx.Done():
@@ -805,6 +806,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				if current != nil && current.group {
 					groupMode.Store(true)
 				}
+				multiParty := current != nil && current.multiParty()
+				peerCameraOff := current != nil && current.peerCameraOff
 				e.mu.Unlock()
 				if groupMode.Load() {
 					audioReception.Retain(audioReceivers.ActiveAudioSSRCs())
@@ -827,13 +830,29 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					return
 				}
 				videoStats := txVideoPipe.SenderStats()
-				// In a group call whoever sends us video gets our reports also while we send none.
-				// A 1:1 call's stay as they were, also once a roster came: only with our own video.
-				// Source of truth: https://github.com/oxidezap/whatsapp-rust/pull/2402
+				// Whoever sends us video gets our reports also while we send none. In a 1:1 call,
+				// also once it has a roster, a report is a Sender Report if we sent video since the
+				// one before, else a Receiver Report, and there is none on a camera that is off.
+				// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5c6f40166eec139569708e9583bccb90d82011a4/wacore/src/voip/session.rs#L368-L415
 				videoReports := videoReception.Reports(nowMs)
-				if videoStats.PacketsSent > 0 || len(videoReports) > 0 && e.multiParty(callID) {
+				sending := videoStats.PacketsSent > 0
+				if !multiParty {
+					sending = videoStats.PacketsSent != videoReported
+					if peerCameraOff {
+						videoReports = nil
+					}
+				}
+				videoReported = videoStats.PacketsSent
+				if call != nil {
+					var told *rtp.RtcpReceptionReport
+					if !multiParty && len(videoReports) > 0 {
+						told = videoReports[0]
+					}
+					call.videoReport.Store(told)
+				}
+				if sending || len(videoReports) > 0 {
 					sender := &videoStats
-					if videoStats.PacketsSent == 0 {
+					if !sending {
 						sender = nil
 					}
 					_, err = sendMediaSrtcpReceptionReports(
@@ -841,7 +860,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 						sender,
 						nowMs,
 						videoReports,
-						groupMode.Load() && audioReceivers.HasCommittedGroupUpdate(),
+						multiParty && audioReceivers.HasCommittedGroupUpdate(),
 						func(packet []byte) error {
 							_, sendErr := ch.Send(packet)
 							return sendErr
@@ -1084,7 +1103,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				videoState = &videoReceiveState{orientation: -1}
 				videoReceiveStates[media.receiver] = videoState
 			}
-			videoReception.Observe(vh.Ssrc, vh.SequenceNumber, vh.Timestamp, uint64(time.Now().UnixMilli()), 90000)
+			arrivalMs := uint64(time.Now().UnixMilli())
+			videoReception.Observe(vh.Ssrc, vh.SequenceNumber, vh.Timestamp, arrivalMs, 90000)
+			videoReception.CountPayload(vh.Ssrc, media.Received, arrivalMs)
 			orientation := -1
 			if vh.VideoExtension != nil {
 				orientation = vh.VideoExtension.DisplayOrientation()
@@ -1179,8 +1200,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		if kind != mediaPayloadAudio {
 			if e.multiParty(callID) {
 				carriedAudio(audioReceivers.UnprotectAuxiliary(pkt))
+			} else if vh.PayloadType == rtp.RtpPayloadTypeVideoFEC {
+				if ssrc, received, ok := audioReceivers.VideoRepair(pkt); ok {
+					videoReception.CountPayload(ssrc, received, uint64(time.Now().UnixMilli()))
+				}
 			}
-			if vh.PayloadType != rtp.RtpPayloadTypeVideoFEC { // unused, every camera has it
+			if vh.PayloadType != rtp.RtpPayloadTypeVideoFEC { // repairs nothing here, every camera has it
 				unreadable(vh)
 			}
 			log.Debug().Uint8("payload_type", vh.PayloadType).Uint32("ssrc", vh.Ssrc).Msg("dropping unknown RTP payload")
@@ -1287,7 +1312,7 @@ func prepareWasmRelayStreamSSRCs(
 }
 
 // sendMediaSrtcpReceptionReports sends reports through send, as Sender Reports with stats or
-// without them, when this stream has sent nothing, as Receiver Reports.
+// without them, when this stream sends nothing, as Receiver Reports.
 func sendMediaSrtcpReceptionReports(
 	sender *mediaSrtcpSender,
 	stats *rtp.RtcpSenderStats,

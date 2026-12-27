@@ -43,6 +43,17 @@ func (s *RtcpReceptionStatsSet) Observe(
 	stream.Observe(ssrc, sequence, rtpTimestamp, arrivalMs, clockRate)
 }
 
+// CountPayload counts received payload bytes for ssrc's stream, if it is tracked
+// (RtcpReceptionStats.CountPayload).
+func (s *RtcpReceptionStatsSet) CountPayload(ssrc uint32, bytes int, arrivalMs uint64) {
+	s.mu.Lock()
+	stream := s.streams[ssrc]
+	s.mu.Unlock()
+	if stream != nil {
+		stream.CountPayload(ssrc, bytes, arrivalMs)
+	}
+}
+
 // ObserveSenderReport records sender timing in the matching SSRC-specific state.
 func (s *RtcpReceptionStatsSet) ObserveSenderReport(
 	senderSSRC uint32,

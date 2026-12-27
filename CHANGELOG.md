@@ -52,6 +52,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ### engine/video — `implemented`
 
+- 1:1 calls: our report on the peer's video states the payload bytes received and
+  the receive rate in the 24-byte extension, which was all zero. It counts video
+  FEC packets too, which are now authenticated for that and still repair nothing.
+  Audio reports keep the zeros.
+- 1:1 calls: the report also goes out while we send no video, then as a Receiver
+  Report, and pauses while the peer's camera is off. It keeps the 1:1 form in a
+  call whose roster names only the peer; before, such a call got the group form.
+- New `Call.VideoReport`: what the latest report of a 1:1 call told the peer.
 - A peer's PLI/FIR now only asks the source for an IDR (`OnVideoKeyframeRequest`);
   it no longer holds back our outbound deltas until the next IDR. iPhones send
   PLIs several times a minute on a clean path, so each one froze our video for

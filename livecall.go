@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/signaling"
 	"go.mau.fi/whatsmeow/types"
 )
@@ -64,7 +65,8 @@ type Call struct {
 	// participantKeyframes is the same for RequestParticipantKeyframe, by video SSRC.
 	participantKeyframesMu sync.Mutex
 	participantKeyframes   map[uint32]bool
-	mediaPaused            atomic.Bool // SetMediaPaused
+	mediaPaused            atomic.Bool                             // SetMediaPaused
+	videoReport            atomic.Pointer[rtp.RtcpReceptionReport] // VideoReport; nil: none
 }
 
 // GroupCallState is a sanitized group-call roster. Transaction zero may contain
@@ -638,6 +640,16 @@ func (c *Call) videoSinkRef() VideoSink {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.videoSink
+}
+
+// VideoReport is what a 1:1 call's latest report, one every 1.5 s, told the peer about its
+// video: the receive rate, the loss since the report before and more. ok is false while there
+// is none: before the peer's first video packet, while its camera is off, in a group call.
+func (c *Call) VideoReport() (report rtp.RtcpReceptionReport, ok bool) {
+	if r := c.videoReport.Load(); r != nil {
+		return *r, true
+	}
+	return rtp.RtcpReceptionReport{}, false
 }
 
 // OnVideoState registers a callback fired for each inbound <video> state stanza — the peer's
