@@ -33,7 +33,7 @@ const (
 	videoPLIInterval                = 300 * time.Millisecond
 	relayConnectTimeout             = 12 * time.Second
 	// audienceSettle is how long after a member joined, or after a new key, our source is
-	// asked for a key frame: by then their devices have the key too.
+	// asked for a key frame and our state repeated: by then their devices have the key too.
 	audienceSettle = 400 * time.Millisecond
 )
 
@@ -676,14 +676,15 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		e.mu.Unlock()
 	}()
 
-	askForKeyframe := func() {
-		if call != nil && ctx.Err() == nil {
-			call.requestVideoKeyframe()
-		}
-	}
 	// Who is new, or has a new key a moment later than we do, cannot decode our video before
 	// its next IDR. The others can, so it goes on until then.
-	audienceTimer := time.AfterFunc(audienceSettle, askForKeyframe)
+	// They have not heard about our microphone and camera either.
+	audienceTimer := time.AfterFunc(audienceSettle, func() {
+		if call != nil && ctx.Err() == nil {
+			call.requestVideoKeyframe()
+			e.repeatOurState(callID, call)
+		}
+	})
 	audienceTimer.Stop()
 	defer audienceTimer.Stop()
 	audioReceivers.onAudience(func() { audienceTimer.Reset(audienceSettle) })

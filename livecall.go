@@ -35,9 +35,10 @@ type Call struct {
 	onMuteState    func(muted bool)
 	localMuted     bool
 	muteAnnounced  bool
-	// muteSendMu orders this side's mute_v2 sends, so the initial announcement
-	// cannot overtake a later SetMuted on the wire.
-	muteSendMu                sync.Mutex
+	// stateSendMu orders what this side says about its microphone and camera, so that
+	// neither the initial announcement nor a repeat (repeatOurState) overtakes a later
+	// change on the wire.
+	stateSendMu               sync.Mutex
 	videoSink                 VideoSink
 	onVideoState              func(VideoState)
 	onVideoKeyframeRequest    func()
@@ -324,6 +325,8 @@ func (c *Call) EndLocally(reason string) bool { return c.eng.endLocally(c.id, re
 // the peer acknowledges the transition with state 4 or state 1. A group call knows no
 // upgrade: in a video one this is SetVideoEnabled(true), in an audio one an error.
 func (c *Call) StartVideo() error {
+	c.stateSendMu.Lock()
+	defer c.stateSendMu.Unlock()
 	return c.eng.transitionVideo(c.id, signaling.VideoStateUpgradeRequestV2)
 }
 
@@ -335,12 +338,16 @@ func (c *Call) AcceptVideo() error {
 
 // StopVideo stops this client's outbound video while preserving peer video and audio.
 func (c *Call) StopVideo() error {
+	c.stateSendMu.Lock()
+	defer c.stateSendMu.Unlock()
 	return c.eng.transitionVideo(c.id, signaling.VideoStateStopped)
 }
 
 // SetVideoEnabled mutes or unmutes this client's outbound camera flow with state 0/1.
 // It does not change whether the peer's video is received.
 func (c *Call) SetVideoEnabled(enabled bool) error {
+	c.stateSendMu.Lock()
+	defer c.stateSendMu.Unlock()
 	return c.eng.setVideoEnabled(c.id, enabled)
 }
 
@@ -894,8 +901,8 @@ func (c *Call) OnMuteState(fn func(muted bool)) {
 // silence instead of the Player's audio, and the new state is announced to the
 // peer with a mute_v2 stanza.
 func (c *Call) SetMuted(muted bool) error {
-	c.muteSendMu.Lock()
-	defer c.muteSendMu.Unlock()
+	c.stateSendMu.Lock()
+	defer c.stateSendMu.Unlock()
 	c.mu.Lock()
 	c.localMuted = muted
 	c.mu.Unlock()

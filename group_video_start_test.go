@@ -2,7 +2,9 @@ package meowcaller
 
 import (
 	"context"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/purpshell/meowcaller/signaling"
 	waBinary "go.mau.fi/whatsmeow/binary"
@@ -55,5 +57,111 @@ func TestAudioGroupStartVideoIsRefused(t *testing.T) {
 	}
 	if len(*sent) != 0 {
 		t.Fatalf("audio group StartVideo sent %d stanzas", len(*sent))
+	}
+}
+
+// told is what a stanza of ours says: "mute 0", "video 1 orientation 0".
+func told(node waBinary.Node) string {
+	child := node.GetChildren()[0]
+	ag := child.AttrGetter()
+	if child.Tag == "mute_v2" {
+		return "mute " + ag.String("mute-state")
+	}
+	s := child.Tag + " " + ag.OptionalString("state")
+	if o := ag.OptionalString("device_orientation"); o != "" {
+		s += " orientation " + o
+	}
+	return s
+}
+
+// In a video group call everyone who joins, and everyone after a new key, hears once how our
+// microphone and camera are by then; in a voice group call only the microphone.
+func TestOurStateIsRepeatedForWhoJoins(t *testing.T) {
+	gt := newGroupVideoTest(t)
+	media := func(kind string) {
+		gt.eng.mu.Lock()
+		gt.eng.calls["CID"].groupUpdate.Media = kind
+		gt.eng.mu.Unlock()
+	}
+	heard := func(what string, want ...string) {
+		t.Helper()
+		gt.sent(audienceSettle + 300*time.Millisecond)
+		var got []string
+		for len(gt.nodes) > 0 {
+			got = append(got, told(<-gt.nodes))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: we said %q, want %q", what, got, want)
+		}
+	}
+	third := mediaTestJID("444", 0)
+	media("video")
+	heard("the first two", "mute 0", "video 1 orientation 0")
+
+	gt.members(3, gt.member, gt.b.device, third)
+	media("video")
+	if err := gt.call.StopVideo(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gt.call.SetMuted(true); err != nil {
+		t.Fatal(err)
+	}
+	heard("a third, and both turned off meanwhile", "video 6 orientation 0", "mute 1", "mute 1", "video 6 orientation 0")
+
+	gt.members(4, gt.member, gt.b.device)
+	media("video")
+	heard("a roster without anybody new")
+	key := iota32()
+	key[0] = 4
+	if err := gt.eng.installGroupEpoch("CID", 4, key, GroupKeyOurs); err != nil {
+		t.Fatal(err)
+	}
+	heard("a new key", "mute 1", "video 6 orientation 0")
+
+	gt.members(5, gt.member, gt.b.device, third)
+	media("audio")
+	heard("a voice group call", "mute 1")
+}
+
+// A repeat that is being sent cannot overtake a change that follows it.
+func TestOurChangeAfterARepeatLandsLast(t *testing.T) {
+	eng, call, _ := testEngineWithGroupCall("video")
+	eng.calls["CID"].localVideo = true
+	var said []string // under stateSendMu
+	sending, release := make(chan struct{}), make(chan struct{})
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		if len(said) == 0 {
+			close(sending)
+			<-release
+		}
+		said = append(said, told(node))
+		return nil
+	}
+	repeated, stopped := make(chan struct{}), make(chan error, 1)
+	go func() { eng.repeatOurState("CID", call); close(repeated) }()
+	<-sending
+	go func() { stopped <- call.StopVideo() }()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	<-repeated
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"mute 0", "video 1 orientation 0", "video 6 orientation 0"}; !slices.Equal(said, want) {
+		t.Errorf("we said %q, want %q", said, want)
+	}
+}
+
+// A 1:1 call repeats nothing, and its camera-on stays as it was: without an orientation.
+func TestDirectCallRepeatsNothing(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var said []string
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error { said = append(said, told(node)); return nil }
+	eng.repeatOurState(call.ID(), call)
+	if err := call.SetVideoEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"video 1"}; !slices.Equal(said, want) {
+		t.Errorf("we said %q, want %q", said, want)
 	}
 }

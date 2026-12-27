@@ -488,7 +488,7 @@ func (e *engine) setVideoEnabled(callID string, enabled bool) error {
 	}
 	m.localVideo = enabled
 	m.videoGate = false
-	to, creator, sender := m.from, m.creator, m.videoTx
+	sender := m.videoTx
 	e.mu.Unlock()
 
 	if sender != nil {
@@ -498,15 +498,11 @@ func (e *engine) setVideoEnabled(callID string, enabled bool) error {
 			sender.disable()
 		}
 	}
-	state, dec := signaling.VideoStateDisabled, ""
+	state := signaling.VideoStateDisabled
 	if enabled {
-		state, dec = signaling.VideoStateEnabled, signaling.VideoStateDecH264
+		state = signaling.VideoStateEnabled
 	}
-	node := signaling.BuildVideoStateWithParams(signaling.VideoStateParams{
-		CallID: callID, To: to, CallCreator: creator, WrapperID: e.nextCallNodeID(),
-		State: state, Dec: dec,
-	})
-	err := e.transmitCallNode(context.Background(), node)
+	err := e.sendCameraState(callID, m, state)
 	if err == nil || !enabled {
 		return err
 	}
@@ -520,6 +516,57 @@ func (e *engine) setVideoEnabled(callID string, enabled bool) error {
 		sender.disable()
 	}
 	return err
+}
+
+// sendCameraState tells whoever is in m's call the state of our camera: enabled, disabled or
+// stopped. In a group call an enabled one has the orientation that native clients send.
+func (e *engine) sendCameraState(callID string, m *engineCall, state int) error {
+	params := signaling.VideoStateParams{CallID: callID, WrapperID: e.nextCallNodeID(), State: state}
+	e.mu.Lock()
+	params.To, params.CallCreator = m.from, m.creator
+	multiParty := m.multiParty()
+	e.mu.Unlock()
+	if state == signaling.VideoStateEnabled {
+		params.Dec = signaling.VideoStateDecH264
+	}
+	if state == signaling.VideoStateStopped || state == signaling.VideoStateEnabled && multiParty {
+		params.DeviceOrientation = new(int)
+	}
+	return e.transmitCallNode(context.Background(), signaling.BuildVideoStateWithParams(params))
+}
+
+// repeatOurState tells everyone in a group call again whether our microphone is muted and, in
+// a video call, whether our camera is on, as native clients do whenever someone joins or
+// leaves: whoever just came was told nothing by us. A camera that is off is stopped, never
+// disabled, which turns a call into a voice call.
+func (e *engine) repeatOurState(callID string, call *Call) {
+	call.stateSendMu.Lock()
+	defer call.stateSendMu.Unlock()
+	e.mu.Lock()
+	m := e.calls[callID]
+	if m == nil || !m.multiParty() {
+		e.mu.Unlock()
+		return
+	}
+	video := m.groupUpdate != nil && m.groupUpdate.Media == "video"
+	state := signaling.VideoStateStopped
+	if m.localVideo && !m.videoGate {
+		state = signaling.VideoStateEnabled
+	}
+	e.mu.Unlock()
+	err := e.sendMuteState(callID, call.IsMuted())
+	if video {
+		err = errors.Join(err, e.sendCameraState(callID, m, state))
+	}
+	if err != nil {
+		e.c.log.Warn().Err(err).Str("call_id", callID).Msg("repeating our microphone and camera state failed")
+		return
+	}
+	ev := e.c.log.Debug().Str("call_id", callID)
+	if video {
+		ev.Int("video_state", state)
+	}
+	ev.Msg("repeated our microphone and camera state for the group call")
 }
 
 func (e *engine) setVideoOrientation(callID string, orientation int) error {
@@ -916,8 +963,8 @@ func (e *engine) announceInitialMuteState(callID string, call *Call) {
 	if !ready || (e.c.wa != nil && e2ehook.InitialMuteAnnouncementSkipped(e.c.wa)) {
 		return
 	}
-	call.muteSendMu.Lock()
-	defer call.muteSendMu.Unlock()
+	call.stateSendMu.Lock()
+	defer call.stateSendMu.Unlock()
 	muted, first := call.claimInitialMuteAnnouncement()
 	if !first {
 		return

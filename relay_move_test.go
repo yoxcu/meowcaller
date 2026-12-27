@@ -142,7 +142,7 @@ func newMoveTest(t *testing.T) *moveTest {
 	mt := &moveTest{
 		T: t, eng: eng, self: mediaTestJID("111", 14), member: mediaTestJID("222", 0),
 		dials: map[string]chan dialed{relayA: make(chan dialed, 4), relayB: make(chan dialed, 4), relayC: make(chan dialed, 4)},
-		nodes: make(chan waBinary.Node, 8), ended: make(chan string, 2),
+		nodes: make(chan waBinary.Node, 64), ended: make(chan string, 2),
 	}
 	c.ownGroupJIDs = func() []types.JID { return []types.JID{mt.self.ToNonAD()} }
 	eng.connectRelay = func(ctx context.Context, addr *net.UDPAddr) (relayChannel, error) {
