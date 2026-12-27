@@ -46,7 +46,9 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   terminate, the call now ends with reason `media_lost` and the peer is sent a
   bare `<terminate>`. Before, the error was only logged: the call stayed open
   locally with no media, and the peer sat on "Reconnecting" until its own
-  timeout.
+  timeout. An incoming 1:1 call that is not answered yet rings on instead, and
+  nothing is sent: `Answer` or the next relay stanza starts its media again,
+  with the RTP and SRTCP numbers going on from the first media loop.
 
 ### engine/video — `implemented`
 
@@ -55,12 +57,17 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   PLIs several times a minute on a clean path, so each one froze our video for
   up to a GOP. The IDR gate stays for local breaks (video start, resume after an
   upgrade gate).
-- While the relay channel holds more than 15000 bytes not yet on the wire
-  (WhatsApp's `vid_rc.sctp_buffer_high_threshold_bytes`), each new video access
+- While the relay channel holds more than 15000 unacknowledged bytes
+  (WhatsApp's `vid_rc.sctp_buffer_high_threshold_bytes`) and the oldest of them
+  has waited for more than 800 ms, each new video access
   unit is dropped whole and video waits for the next IDR, which the source is
-  asked for. The channel is unordered with no retransmissions, so before this
+  asked for, at most every 300 ms. The channel is unordered with no retransmissions, so before this
   the overflow dropped single packets and broke every frame until the next
-  keyframe. `RelayMediaChannel.BufferedAmount` exposes the backlog.
+  keyframe. `RelayMediaChannel.Backlog` exposes both. The bytes alone
+  include those in flight, which a single key frame can bring above the limit.
+- A peer's display orientation travels with its access unit through the reorder
+  buffer (`rtp.VideoAccessUnit.Orientation`), so a picture that waited for a late
+  packet keeps its own.
 
 ### mlow/encoder — `implemented` (output unchanged)
 

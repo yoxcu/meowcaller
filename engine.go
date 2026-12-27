@@ -132,8 +132,9 @@ type engineCall struct {
 	groupRawEpoch     []byte
 	groupEpochTxID    uint32
 	hasGroupEpoch     bool
-	groupRekeyTxID    uint32 // the rekey request being answered, 0: none
-	started           bool
+	groupRekeyTxID    uint32             // the rekey request being answered, 0: none
+	started           bool               // a media loop runs or has ended the call; false again after a loss while unanswered
+	senders           *mediaSenders      // what a media loop sends with, kept for one after it
 	cancel            context.CancelFunc // tears down this call's media goroutine
 	relayNudge        chan struct{}      // holds one; wakes the media's relay refresh before its next tick
 	waitingRoomCancel context.CancelFunc
@@ -168,11 +169,14 @@ func (e *engine) multiParty(callID string) bool {
 	return m != nil && m.multiParty()
 }
 
-// unansweredGroupInvite reports whether m is an incoming group call that Answer has
-// not accepted yet. The caller holds e.mu.
-func (m *engineCall) unansweredGroupInvite() bool {
-	return m.group && m.direction == CallDirectionIncoming && !m.answered
+// unanswered reports whether m is an incoming call that Answer has not accepted yet. The
+// caller holds e.mu.
+func (m *engineCall) unanswered() bool {
+	return m.direction == CallDirectionIncoming && !m.answered
 }
+
+// unansweredGroupInvite is unanswered for a group call. The caller holds e.mu.
+func (m *engineCall) unansweredGroupInvite() bool { return m.group && m.unanswered() }
 
 // newEngine creates the engine for a Client.
 func newEngine(c *Client) *engine {

@@ -56,7 +56,7 @@ func (c *fakeRelayChannel) Recv(buf []byte) (int, error) {
 	}
 }
 
-func (c *fakeRelayChannel) BufferedAmount() uint64 { return 0 }
+func (c *fakeRelayChannel) Backlog() (uint64, time.Duration) { return 0, 0 }
 
 func (c *fakeRelayChannel) Close() error {
 	c.once.Do(func() {
@@ -640,6 +640,128 @@ func TestDirectCallKeepsItsRelay(t *testing.T) {
 	mt.isClosed(a, "the relay")
 	mt.endsWith("hangup")
 	mt.terminates()
+}
+
+// ringingCall makes the test's call an incoming 1:1 call that nobody has answered, with its
+// key.
+func (mt *moveTest) ringingCall() *engineCall {
+	mt.eng.mu.Lock()
+	defer mt.eng.mu.Unlock()
+	m := mt.eng.calls["CID"]
+	m.group, m.direction, m.callKey, m.from = false, CallDirectionIncoming, iota32(), types.NewJID("CID", "call")
+	mt.call.setPhase(CallPhaseRinging)
+	return m
+}
+
+// relayStanza is a caller's stanza that names the relay on host.
+func (mt *moveTest) relayStanza(host string) {
+	mt.Helper()
+	ip := net.ParseIP(host).To4()
+	mt.eng.onRelay("CID", &waBinary.Node{Tag: "transport", Content: []waBinary.Node{{Tag: "relay", Content: []waBinary.Node{
+		{Tag: "key", Content: []byte("key")},
+		{Tag: "token", Attrs: waBinary.Attrs{"id": "0"}, Content: []byte("token of " + host)},
+		{Tag: "te2", Attrs: waBinary.Attrs{"relay_name": host, "token_id": "0", "auth_token_id": "0"}, Content: []byte(append(ip, 0x0d, 0x96))},
+	}}}})
+}
+
+// ringsOn waits until the media is over and expects that the call rings on without a word
+// to the caller.
+func (mt *moveTest) ringsOn(m *engineCall) {
+	mt.Helper()
+	started := true
+	for deadline := time.Now().Add(5 * time.Second); started && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		mt.eng.mu.Lock()
+		started = m.started
+		mt.eng.mu.Unlock()
+	}
+	mt.mediaGone()
+	if started || mt.eng.lookup("CID") != m || len(mt.nodes) != 0 || len(mt.ended) != 0 {
+		mt.Fatalf("after the loss of the media: started %t, %d stanzas sent, ended %d times", started, len(mt.nodes), len(mt.ended))
+	}
+}
+
+// nextAudio is the next audio packet we sent to ch.
+func (mt *moveTest) nextAudio(ch *fakeRelayChannel) (rtp.RtpHeader, []byte) {
+	mt.Helper()
+	for {
+		if p := ch.next(mt.T); relay.ClassifyRelayPacket(p) == relay.RelayPacketRtp {
+			h, _ := rtp.ParseRtpHeader(p)
+			return h, p
+		}
+	}
+}
+
+// An incoming 1:1 call whose relay fails while it rings goes on ringing, also on the
+// account's phone: no terminate, and the next relay stanza and Answer start the media anew.
+// Once it is answered a lost relay ends it.
+func TestRingingCallOutlivesItsRelay(t *testing.T) {
+	mt := newMoveTest(t)
+	m := mt.ringingCall()
+	mt.relayStanza(relayA)
+	mt.dialed(relayA).answer <- relayAnswer{err: errors.New("unreachable")}
+	mt.ringsOn(m)
+
+	mt.relayStanza(relayB)
+	b := mt.up(relayB)
+	mt.nextAudio(b)
+	last, _ := mt.nextAudio(b)
+	_ = b.Close()
+	mt.ringsOn(m)
+	for len(b.sent) > 0 {
+		if p := <-b.sent; relay.ClassifyRelayPacket(p) == relay.RelayPacketRtp {
+			last, _ = rtp.ParseRtpHeader(p)
+		}
+	}
+
+	if err := mt.call.Answer(); err != nil {
+		t.Fatal(err)
+	}
+	if node := <-mt.nodes; node.GetChildren()[0].Tag != "accept" {
+		t.Fatalf("Answer sent %v", node)
+	}
+	b = mt.up(relayB)
+	// The same key and SSRC: a sequence number must not come twice.
+	first, _ := mt.nextAudio(b)
+	if n := first.SequenceNumber - last.SequenceNumber; first.Ssrc != last.Ssrc || n < 1 || n > 2 {
+		t.Fatalf("the audio starts again with packet %d after %d", first.SequenceNumber, last.SequenceNumber)
+	}
+	_ = b.Close()
+	mt.endsWith("media_lost")
+	mt.terminates()
+}
+
+// The relay may elect another device of the caller while no media runs: the media that
+// Answer starts hears that one.
+func TestRingingCallHearsThePeerElectedMeanwhile(t *testing.T) {
+	mt := newMoveTest(t)
+	m := mt.ringingCall()
+	mt.relayStanza(relayA)
+	a := mt.up(relayA)
+	mt.nextAudio(a)
+	_ = a.Close()
+	mt.ringsOn(m)
+	other := mediaTestJID("222", 9)
+	mt.eng.mu.Lock()
+	m.peerLID = other.String()
+	mt.eng.mu.Unlock()
+	heard := make(chan ParticipantAudioFrame, 8)
+	mt.call.OnParticipantAudio(func(f ParticipantAudioFrame) { heard <- f })
+	if err := mt.call.Answer(); err != nil {
+		t.Fatal(err)
+	}
+	a = mt.up(relayA)
+	voice := newParticipantVoice(t, iota32(), mt.self, other, 440)
+	for range 3 {
+		a.toUs <- voice.packet(t)
+	}
+	select {
+	case f := <-heard:
+		if f.Device != other {
+			t.Fatalf("heard %v, want %v", f.Device, other)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the elected device is not heard")
+	}
 }
 
 // swappingChannel fails its Send because the link moved on during it.

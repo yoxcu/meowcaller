@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
+	"time"
 
 	"github.com/pion/datachannel"
 	"github.com/pion/dtls/v3"
@@ -82,6 +84,9 @@ type RelayMediaChannel struct {
 	assoc    *sctp.Association
 	dc       *datachannel.DataChannel
 	log      zerolog.Logger
+
+	sendMu  sync.Mutex // orders the writes as backlog has them
+	backlog sendBacklog
 }
 
 // Close tears down the media stack in reverse order of construction.
@@ -103,7 +108,12 @@ func (c *RelayMediaChannel) Close() error {
 func (c *RelayMediaChannel) Send(data []byte) (int, error) {
 	// NOT VALIDATED: no vector exists for the live transport; exercised only against a real relay.
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/src/voip/transport.rs#L118-L124
+	c.sendMu.Lock()
 	n, err := c.dc.Write(data)
+	if err == nil {
+		c.backlog.wrote(time.Now(), n, c.dc.BufferedAmount())
+	}
+	c.sendMu.Unlock()
 	if err != nil {
 		c.log.Debug().Err(err).Int("packet_bytes", len(data)).Msg("relay send failed")
 		return n, &CallTransportError{Op: "send", Err: err}
@@ -112,12 +122,53 @@ func (c *RelayMediaChannel) Send(data []byte) (int, error) {
 	return n, nil
 }
 
-// BufferedAmount reports the bytes the channel has accepted but not yet put on
-// the wire. The media channel neither retransmits nor pushes back, so a send
-// rate above the link's shows up here first.
-func (c *RelayMediaChannel) BufferedAmount() uint64 {
+// Backlog reports the bytes the relay has not acknowledged and how long the oldest of
+// them has waited. SCTP counts what is in flight as well as what it has not put on the
+// wire yet, so the bytes alone are no sign of congestion: a large picture stands there for
+// round trips on an idle link. The wait shows a send rate above the link's, wherever the
+// bytes queue: the media channel neither retransmits nor pushes back.
+func (c *RelayMediaChannel) Backlog() (bytes uint64, wait time.Duration) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/transport.rs#L131-L133
-	return c.dc.BufferedAmount()
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	bytes = c.dc.BufferedAmount()
+	return bytes, c.backlog.wait(time.Now(), bytes)
+}
+
+// sendBacklog remembers when the bytes a channel still buffers were written. The bytes
+// written less those buffered are the ones done with, oldest first.
+type sendBacklog struct {
+	written uint64
+	waiting []sentPacket
+}
+
+type sentPacket struct {
+	end uint64 // sendBacklog.written after it
+	at  time.Time
+}
+
+// wrote records a packet of n bytes; buffered is the channel's amount after it.
+func (b *sendBacklog) wrote(now time.Time, n int, buffered uint64) {
+	b.written += uint64(n)
+	b.waiting = append(b.waiting, sentPacket{end: b.written, at: now})
+	b.release(buffered)
+}
+
+func (b *sendBacklog) release(buffered uint64) {
+	i := 0
+	for i < len(b.waiting) && b.waiting[i].end+buffered <= b.written {
+		i++
+	}
+	b.waiting = b.waiting[i:]
+}
+
+// wait is how long the oldest byte still buffered has waited, 0 without one.
+func (b *sendBacklog) wait(now time.Time, buffered uint64) time.Duration {
+	b.release(buffered)
+	if len(b.waiting) == 0 {
+		return 0
+	}
+	return now.Sub(b.waiting[0].at)
 }
 
 // Recv reads one DataChannel message into buf, returning its length.

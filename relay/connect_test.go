@@ -9,60 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/datachannel"
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
-	"github.com/pion/logging"
-	"github.com/pion/sctp"
+	"github.com/purpshell/meowcaller/internal/relaytest"
 )
-
-// localRelay is a relay's transport on loopback: DTLS, and with sctpToo also SCTP and the
-// pre-negotiated DataChannel, which it returns on the channel.
-func localRelay(t *testing.T, sctpToo bool) (*net.UDPAddr, <-chan *datachannel.DataChannel) {
-	t.Helper()
-	cert, err := selfsign.GenerateSelfSigned()
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := dtls.ListenWithOptions("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, dtls.WithCertificates(cert))
-	if err != nil {
-		t.Fatal(err)
-	}
-	opened := make(chan *datachannel.DataChannel, 1)
-	ended := make(chan struct{})
-	var server net.Conn
-	t.Cleanup(func() {
-		_ = listener.Close()
-		<-ended
-		if server != nil {
-			_ = server.Close()
-		}
-	})
-	go func() {
-		defer close(ended)
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		server = conn
-		if !sctpToo {
-			_ = conn.(*dtls.Conn).Handshake()
-			return
-		}
-		assoc, err := sctp.ServerWithOptions(sctp.WithNetConn(conn))
-		if err != nil {
-			return
-		}
-		dc, err := datachannel.Dial(assoc, 0, &datachannel.Config{
-			Negotiated: true, LoggerFactory: logging.NewDefaultLoggerFactory(),
-		})
-		if err != nil {
-			return
-		}
-		opened <- dc
-	}()
-	return listener.Addr().(*net.UDPAddr), opened
-}
 
 // waitNoStack waits until no goroutine but the caller's runs in one of the packages.
 func waitNoStack(t *testing.T, packages ...string) {
@@ -96,7 +44,7 @@ func TestConnectRelayMediaEndsWithItsContext(t *testing.T) {
 		left []string // the packages with no goroutine left
 	}{
 		{"no answer", func(*testing.T) *net.UDPAddr { return silent.LocalAddr().(*net.UDPAddr) }, []string{"pion/dtls", "pion/sctp"}},
-		{"dtls only", func(t *testing.T) *net.UDPAddr { addr, _ := localRelay(t, false); return addr }, []string{"pion/sctp"}},
+		{"dtls only", func(t *testing.T) *net.UDPAddr { addr, _ := relaytest.Listen(t, false); return addr }, []string{"pion/sctp"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			addr := tc.addr(t)
@@ -125,7 +73,7 @@ func TestConnectRelayMediaEndsWithItsContext(t *testing.T) {
 // call that moves to another relay closes the old one from its keepalive loop. The
 // connecting context may be long over by then.
 func TestRelayMediaChannelCloseEndsAWaitingReader(t *testing.T) {
-	addr, opened := localRelay(t, true)
+	addr, opened := relaytest.Listen(t, true)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	ch, err := ConnectRelayMedia(ctx, addr)
 	cancel()

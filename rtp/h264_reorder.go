@@ -12,12 +12,13 @@ const (
 	videoLateWindow  = 256
 )
 
-type heldVideoPacket struct {
-	sequence  uint16
-	timestamp uint32
-	marker    bool
-	payload   []byte
-	since     time.Time
+type videoPacket struct {
+	sequence    uint16
+	timestamp   uint32
+	marker      bool
+	orientation int
+	payload     []byte
+	since       time.Time // when it was held
 }
 
 // H264ReorderingAssembler puts video RTP back in sequence order before an
@@ -29,49 +30,65 @@ type H264ReorderingAssembler struct {
 	assembler   H264AccessUnitAssembler
 	expected    uint16
 	hasExpected bool
-	held        []heldVideoPacket
+	held        []videoPacket
+	orientation int // of the packets released so far, once oriented
+	oriented    bool
 }
 
-// Push consumes one RTP packet received at now. It returns the access units
-// completed by the packets it released, and whether a loss withholds every access unit
+// Push consumes one RTP packet received at now; orientation is its display orientation,
+// negative if it names none. It returns the access units completed by the packets it
+// released, and whether a loss withholds every access unit
 // from here on until an IDR.
-func (r *H264ReorderingAssembler) Push(now time.Time, sequence uint16, timestamp uint32, marker bool, payload []byte) (units []VideoAccessUnit, keyframeNeeded bool) {
+func (r *H264ReorderingAssembler) Push(now time.Time, sequence uint16, timestamp uint32, marker bool, orientation int, payload []byte) (units []VideoAccessUnit, keyframeNeeded bool) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/2c7c595c763a426706a5e75ca3bcbddfe723f0a8/wacore/src/voip/fec_receive.rs#L171-L229
+	packet := videoPacket{
+		sequence: sequence, timestamp: timestamp, marker: marker,
+		orientation: orientation, payload: payload, since: now,
+	}
 	switch ahead := int16(sequence - r.expected); {
 	case !r.hasExpected || ahead == 0:
-		r.release(&units, sequence, timestamp, marker, payload)
+		r.release(&units, packet)
 		r.drain(&units)
 	case ahead < 0 && ahead > -videoLateWindow:
 	case ahead < 0 || ahead >= videoRestartJump:
 		for _, held := range r.held {
-			r.release(&units, held.sequence, held.timestamp, held.marker, held.payload)
+			r.release(&units, held)
 		}
 		r.held = r.held[:0]
-		r.release(&units, sequence, timestamp, marker, payload)
+		r.release(&units, packet)
 	default:
-		r.hold(now, sequence, timestamp, marker, payload, ahead)
+		r.hold(packet, ahead)
 	}
 	r.expire(now, &units)
 	return units, r.assembler.keyframeNeeded
 }
 
-// VideoAccessUnit is one complete, decodable access unit and the RTP timestamp its packets
-// share.
+// VideoAccessUnit is one complete, decodable access unit, the RTP timestamp its packets
+// share, and its display orientation: the last one named up to its end in sequence order,
+// or -1.
 type VideoAccessUnit struct {
 	RTPTimestamp uint32
+	Orientation  int
 	Data         []byte
 }
 
-func (r *H264ReorderingAssembler) release(units *[]VideoAccessUnit, sequence uint16, timestamp uint32, marker bool, payload []byte) {
+func (r *H264ReorderingAssembler) release(units *[]VideoAccessUnit, packet videoPacket) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/2c7c595c763a426706a5e75ca3bcbddfe723f0a8/wacore/src/voip/fec_receive.rs#L171-L229
-	if data, complete, _ := r.assembler.Push(sequence, marker, payload); complete {
-		*units = append(*units, VideoAccessUnit{RTPTimestamp: timestamp, Data: data})
+	if packet.orientation >= 0 {
+		r.orientation, r.oriented = packet.orientation, true
 	}
-	r.expected = sequence + 1
+	if data, complete, _ := r.assembler.Push(packet.sequence, packet.marker, packet.payload); complete {
+		unit := VideoAccessUnit{RTPTimestamp: packet.timestamp, Orientation: -1, Data: data}
+		if r.oriented {
+			unit.Orientation = r.orientation
+		}
+		*units = append(*units, unit)
+	}
+	r.expected = packet.sequence + 1
 	r.hasExpected = true
 }
 
-func (r *H264ReorderingAssembler) hold(now time.Time, sequence uint16, timestamp uint32, marker bool, payload []byte, ahead int16) {
+func (r *H264ReorderingAssembler) hold(packet videoPacket, ahead int16) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/2c7c595c763a426706a5e75ca3bcbddfe723f0a8/wacore/src/voip/fec_receive.rs#L211-L228
 	at := len(r.held)
 	for i, held := range r.held {
@@ -84,15 +101,10 @@ func (r *H264ReorderingAssembler) hold(now time.Time, sequence uint16, timestamp
 			break
 		}
 	}
-	r.held = append(r.held, heldVideoPacket{})
+	r.held = append(r.held, videoPacket{})
 	copy(r.held[at+1:], r.held[at:])
-	r.held[at] = heldVideoPacket{
-		sequence:  sequence,
-		timestamp: timestamp,
-		marker:    marker,
-		payload:   append([]byte(nil), payload...),
-		since:     now,
-	}
+	packet.payload = append([]byte(nil), packet.payload...)
+	r.held[at] = packet
 }
 
 func (r *H264ReorderingAssembler) drain(units *[]VideoAccessUnit) {
@@ -100,7 +112,7 @@ func (r *H264ReorderingAssembler) drain(units *[]VideoAccessUnit) {
 	for len(r.held) > 0 && r.held[0].sequence == r.expected {
 		held := r.held[0]
 		r.held = r.held[1:]
-		r.release(units, held.sequence, held.timestamp, held.marker, held.payload)
+		r.release(units, held)
 	}
 }
 
@@ -118,7 +130,7 @@ func (r *H264ReorderingAssembler) expire(now time.Time, units *[]VideoAccessUnit
 		}
 		held := r.held[0]
 		r.held = r.held[1:]
-		r.release(units, held.sequence, held.timestamp, held.marker, held.payload)
+		r.release(units, held)
 		r.drain(units)
 	}
 }

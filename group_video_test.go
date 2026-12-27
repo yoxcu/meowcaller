@@ -53,6 +53,7 @@ type testCamera struct {
 	seq       uint16
 	ts        uint32
 	srtcpKeys srtp.E2eSrtpKeys
+	extension *rtp.VideoRtpExtension // of its packets, nil: none
 }
 
 func newTestCamera(t *testing.T, self, device types.JID, slot uint32) *testCamera {
@@ -85,6 +86,7 @@ func (c *testCamera) picture(pt uint8, idr bool) (packets [][]byte) {
 		c.seq++
 		packet, err := c.pipe.ProtectRTP(&rtp.RtpHeader{
 			PayloadType: pt, SequenceNumber: c.seq, Timestamp: c.ts, Ssrc: c.ssrc, Marker: i == 2,
+			VideoExtension: c.extension,
 		}, []byte{nal&0xe0 | 28, nal&0x1f | bounds, 0xaa, byte(c.seq)})
 		if err != nil {
 			c.t.Fatal(err)
@@ -223,6 +225,32 @@ func TestMemberKeyframeRequestIsRepeated(t *testing.T) {
 	gt.sent(50 * time.Millisecond)
 	if n := gt.shown()[gt.a.device]; n != 2 {
 		t.Errorf("%d of 2 pictures from the IDR on", n)
+	}
+}
+
+// The phone is turned, and the last packet of the picture before comes after the whole key
+// frame that shows it: each picture has the orientation it was sent with.
+func TestOrientationOfReorderedPictures(t *testing.T) {
+	gt := newGroupVideoTest(t)
+	turned := func(orientation uint8, idr bool) [][]byte {
+		gt.a.extension = &rtp.VideoRtpExtension{MediaFrameInfo: orientation}
+		return gt.a.picture(97, idr)
+	}
+	first, before, key := turned(0, true), turned(0, false), turned(1, true)
+	gt.receive(first...)
+	gt.receive(before[0], before[1])
+	gt.receive(key...)
+	gt.receive(before[2])
+	gt.receive(turned(1, false)...)
+	for i, want := range []int{0, 0, 1, 1} {
+		select {
+		case f := <-gt.pictures:
+			if f.Orientation != want {
+				t.Errorf("picture %d has orientation %d, want %d", i, f.Orientation, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("picture %d did not come", i)
+		}
 	}
 }
 

@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/purpshell/meowcaller/diag"
@@ -57,7 +59,7 @@ func TestParticipantVideoFrameCarriesRTPTimestamp(t *testing.T) {
 		Header:        rtp.RtpHeader{Marker: true, Ssrc: 0x12345678, Timestamp: 0xfffff600}, // of a later unit
 	}
 	au := []byte{0, 0, 0, 1, 0x65, 1}
-	got := participantVideoFrame(media, 1, rtp.VideoAccessUnit{RTPTimestamp: 0xfffff000, Data: au})
+	got := participantVideoFrame(media, rtp.VideoAccessUnit{RTPTimestamp: 0xfffff000, Orientation: 1, Data: au})
 	if got.RTPTimestamp != 0xfffff000 || got.SSRC != 0x12345678 || got.Orientation != 1 ||
 		got.ParticipantID != "300:4@lid" || !bytes.Equal(got.AccessUnit, au) {
 		t.Fatalf("participant frame = %#v", got)
@@ -353,6 +355,7 @@ func TestPeerKeyframeRequestAsksForIDRWithoutGatingDeltas(t *testing.T) {
 
 type fakeVideoChannel struct {
 	buffered uint64
+	wait     time.Duration
 	sent     int
 }
 
@@ -361,51 +364,66 @@ func (c *fakeVideoChannel) Send(packet []byte) (int, error) {
 	return len(packet), nil
 }
 
-func (c *fakeVideoChannel) BufferedAmount() uint64 { return c.buffered }
+func (c *fakeVideoChannel) Backlog() (uint64, time.Duration) { return c.buffered, c.wait }
 
 func TestVideoSenderDropsWholeAccessUnitsWhileTheRelayIsCongested(t *testing.T) {
-	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
-	if err != nil {
-		t.Fatalf("pipe: %v", err)
-	}
-	ch := &fakeVideoChannel{}
-	asked := 0
-	sender := &videoSender{
-		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: ch,
-		active: true, keyframeRequired: true, requestIDR: func() { asked++ },
-	}
-	idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
-	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
-	sender.send(idr, 50*time.Millisecond)
-	sender.send(delta, 50*time.Millisecond)
-	if ch.sent != 2 || asked != 0 {
-		t.Fatalf("uncongested: sent %d packets, asked %d IDRs; want 2 and 0", ch.sent, asked)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+		if err != nil {
+			t.Fatalf("pipe: %v", err)
+		}
+		ch := &fakeVideoChannel{}
+		var asked atomic.Int32
+		sender := &videoSender{
+			pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: ch,
+			active: true, keyframeRequired: true, requestIDR: func() { asked.Add(1) },
+		}
+		idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+		delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+		sender.send(idr, 50*time.Millisecond)
+		sender.send(delta, 50*time.Millisecond)
+		ch.buffered = videoCongestionBufferedBytes + 1 // a key frame in flight
+		sender.send(delta, 50*time.Millisecond)
+		ch.buffered, ch.wait = videoCongestionBufferedBytes, 2*videoCongestionWait // a lost packet
+		sender.send(delta, 50*time.Millisecond)
+		if ch.sent != 4 || asked.Load() != 0 {
+			t.Fatalf("uncongested: sent %d packets, asked %d IDRs; want 4 and 0", ch.sent, asked.Load())
+		}
 
-	ch.buffered = videoCongestionBufferedBytes + 1
-	sender.send(delta, 50*time.Millisecond)
-	sender.send(delta, 50*time.Millisecond)
-	if ch.sent != 2 {
-		t.Fatalf("congested channel was handed %d more packets", ch.sent-2)
-	}
-	if asked != 1 {
-		t.Fatalf("congestion asked for %d IDRs, want 1", asked)
-	}
-	sender.send(idr, 50*time.Millisecond)
-	if ch.sent != 2 || asked != 2 {
-		t.Fatalf("an IDR dropped to congestion: sent %d, asked %d; want 2 and 2", ch.sent, asked)
-	}
+		ch.buffered = videoCongestionBufferedBytes + 1
+		sender.send(delta, 50*time.Millisecond)
+		sender.send(delta, 50*time.Millisecond)
+		if ch.sent != 4 {
+			t.Fatalf("congested channel was handed %d more packets", ch.sent-4)
+		}
+		if asked.Load() != 1 {
+			t.Fatalf("congestion asked for %d IDRs, want 1", asked.Load())
+		}
+		// The IDR meets the same congestion: the next request waits for its turn.
+		sender.send(idr, 50*time.Millisecond)
+		sender.send(idr, 50*time.Millisecond)
+		if ch.sent != 4 || asked.Load() != 1 {
+			t.Fatalf("an IDR dropped to congestion: sent %d, asked %d; want 4 and 1", ch.sent, asked.Load())
+		}
+		time.Sleep(videoPLIInterval)
+		synctest.Wait()
+		if asked.Load() != 2 {
+			t.Fatalf("asked for %d IDRs after the interval, want 2", asked.Load())
+		}
 
-	ch.buffered = 0
-	sender.send(delta, 50*time.Millisecond)
-	if ch.sent != 2 {
-		t.Fatal("a delta went out after a congestion drop, before an IDR")
-	}
-	sender.send(idr, 50*time.Millisecond)
-	sender.send(delta, 50*time.Millisecond)
-	if ch.sent != 4 {
-		t.Fatalf("after the recovery IDR sent %d packets, want 4", ch.sent)
-	}
+		ch.buffered, ch.wait = 0, 0
+		sender.send(delta, 50*time.Millisecond)
+		if ch.sent != 4 {
+			t.Fatal("a delta went out after a congestion drop, before an IDR")
+		}
+		sender.send(idr, 50*time.Millisecond)
+		sender.send(delta, 50*time.Millisecond)
+		time.Sleep(2 * videoPLIInterval)
+		synctest.Wait()
+		if ch.sent != 6 || asked.Load() != 2 {
+			t.Fatalf("after the recovery IDR: sent %d, asked %d; want 6 and 2", ch.sent, asked.Load())
+		}
+	})
 }
 
 func TestVideoSenderWaitsForAnIDRAfterARelayReconnect(t *testing.T) {

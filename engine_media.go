@@ -39,13 +39,14 @@ const (
 
 type videoReceiveState struct {
 	assembler   rtp.H264ReorderingAssembler
-	orientation int
+	orientation int // of the last picture delivered, -1: none named
 	wait        keyframeWait
 }
 
 // maybeStartMedia launches the media loop for callID once both the callKey and the relay
 // endpoint are known, and for an incoming group call once it is answered. It is
-// idempotent — the loop starts exactly once per call.
+// idempotent — the loop starts once per call, and again only after terminateAfterMediaLoss
+// let an unanswered call ring on.
 func (e *engine) maybeStartMedia(callID string) {
 	e.mu.Lock()
 	m := e.calls[callID]
@@ -132,9 +133,27 @@ func (e *engine) maybeStartMedia(callID string) {
 // relay dropped, a send or reconnect failed) rather than through a local end. The
 // peer gets a bare <terminate> so it does not sit on "Reconnecting" until its own
 // timeout. Nothing is sent once the call has ended or been replaced.
+//
+// An incoming 1:1 call has media while it still rings. Losing that ends nothing and tells
+// nobody: the call rings on, here and on the account's other devices, and Answer or the
+// next relay stanza starts the media again.
 func (e *engine) terminateAfterMediaLoss(callID string, owner *engineCall) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/src/voip_control/wacore_backend.rs#L436-L452 and https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/registry.rs#L3811-L3825
-	if owner.call == nil || e.lookup(callID) != owner {
+	if owner.call == nil {
+		return
+	}
+	e.mu.Lock()
+	current := e.calls[callID] == owner
+	ringsOn := current && owner.unanswered()
+	if ringsOn {
+		owner.started, owner.cancel = false, nil
+	}
+	e.mu.Unlock()
+	if !current {
+		return
+	}
+	if ringsOn {
+		e.c.log.Warn().Str("call_id", callID).Msg("media lost before the answer, the call rings on")
 		return
 	}
 	e.c.log.Warn().Str("call_id", callID).Msg("media lost, ending call and telling the peer")
@@ -418,6 +437,29 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			unpublishedReceivers = nil
 		}
+	} else if !groupMode.Load() {
+		// A loop before this one left them; the relay may have elected another peer since.
+		if err = audioReceivers.RekeyFallback(peerLID); err != nil {
+			return fmt.Errorf("rekey media to the current peer: %w", err)
+		}
+	}
+	senders := (*mediaSenders)(nil)
+	e.mu.Lock()
+	if m = e.calls[callID]; m != nil {
+		senders = m.senders
+	}
+	e.mu.Unlock()
+	if senders == nil {
+		senders, err = newMediaSenders(callKey, selfLID, peerLID, ssrc, videoSelfSsrc, appDataSelfSsrc,
+			audioReceivers, WithLogger(log), WithJIDFormatter(e.c.names))
+		if err != nil {
+			return err
+		}
+		e.mu.Lock()
+		if m = e.calls[callID]; m != nil {
+			m.senders = senders
+		}
+		e.mu.Unlock()
 	}
 	audioPlayout := newAudioPlayoutBuffer()
 	var audioPlayoutMu sync.Mutex
@@ -474,20 +516,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 		}
 	}()
-	txPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, ssrc, FrameSamples, WithLogger(log), WithJIDFormatter(e.c.names))
-	if err != nil {
-		return err
-	}
-	if err = audioReceivers.attachSendPipeline(txPipe); err != nil {
-		return fmt.Errorf("attach audio RTP sender: %w", err)
-	}
-	audioRtcp, err := newMediaSrtcpSender(callKey, selfLID, ssrc, false)
-	if err != nil {
-		return err
-	}
-	if err = audioReceivers.attachSRTCPSender(audioRtcp); err != nil {
-		return fmt.Errorf("attach audio SRTCP sender: %w", err)
-	}
+	txPipe, audioRtcp := senders.audio, senders.audioRtcp
 	// The derived E2E-SRTP keys live inside MediaPipeline; record the derivation INPUTS
 	// (callKey + participant-ID info strings) so a reference can re-derive and compare.
 	e.c.diag.Emit("srtp", map[string]any{
@@ -607,36 +636,16 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 
 	// Video send: a second WARP pipeline on our video SSRC, registered on the call so
 	// Call.SendVideoFrame can push encoded H.264 to the relay. Cleared when the loop exits.
-	txVideoPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, videoSelfSsrc, FrameSamples, WithLogger(log), WithJIDFormatter(e.c.names))
-	if err != nil {
-		return err
-	}
-	if err = audioReceivers.attachSendPipeline(txVideoPipe); err != nil {
-		return fmt.Errorf("attach video RTP sender: %w", err)
-	}
-	videoRtcp, err := newMediaSrtcpSender(callKey, selfLID, videoSelfSsrc, true)
-	if err != nil {
-		return err
-	}
-	if err = audioReceivers.attachSRTCPSender(videoRtcp); err != nil {
-		return fmt.Errorf("attach video SRTCP sender: %w", err)
-	}
+	txVideoPipe, videoRtcp := senders.video, senders.videoRtcp
 	vsender := &videoSender{
-		pipe: txVideoPipe, stream: rtp.NewVideoRtpStream(videoSelfSsrc, defaultVideoRtpStepSamples),
+		pipe: txVideoPipe, stream: senders.videoStream,
 		ch: ch, ssrc: videoSelfSsrc, callID: callID, keyframeRequired: true,
 		log: log, diag: e.c.diag, call: call,
 	}
 	if call != nil {
 		vsender.requestIDR = call.requestVideoKeyframe
 	}
-	txAppDataPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, appDataSelfSsrc, FrameSamples, WithLogger(log), WithJIDFormatter(e.c.names))
-	if err != nil {
-		return err
-	}
-	if err = audioReceivers.attachSendPipeline(txAppDataPipe); err != nil {
-		return fmt.Errorf("attach app-data RTP sender: %w", err)
-	}
-	appSender := newAppDataSender(txAppDataPipe, appDataSelfSsrc, func(packet []byte) (int, error) {
+	appSender := newAppDataSender(senders.appData, appDataSelfSsrc, func(packet []byte) (int, error) {
 		if header, ok := rtp.ParseRtpHeader(packet); ok {
 			e.c.diag.Emit("app_data", map[string]any{
 				"event": "out", "ssrc": header.Ssrc, "seq": header.SequenceNumber,
@@ -1076,22 +1085,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				videoReceiveStates[media.receiver] = videoState
 			}
 			videoReception.Observe(vh.Ssrc, vh.SequenceNumber, vh.Timestamp, uint64(time.Now().UnixMilli()), 90000)
+			orientation := -1
 			if vh.VideoExtension != nil {
-				orientation := vh.VideoExtension.DisplayOrientation()
-				if orientation != videoState.orientation {
-					videoState.orientation = orientation
-					if sink, ok := callVideoSink(call).(VideoOrientationSink); ok {
-						sink.SetOrientation(orientation)
-					}
-					log.Debug().
-						Int("orientation", orientation).
-						Uint8("media_frame_info", vh.VideoExtension.MediaFrameInfo).
-						Msg("updated peer video orientation from RTP")
-					e.c.diag.Emit("video", map[string]any{
-						"event": "orientation", "orientation": orientation,
-						"media_frame_info": vh.VideoExtension.MediaFrameInfo,
-					})
-				}
+				orientation = vh.VideoExtension.DisplayOrientation()
 			}
 			if videoWirePacket < videoWirePacketLimit {
 				headerLen, _ := rtp.RtpHeaderByteLength(pkt)
@@ -1112,6 +1108,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				vh.SequenceNumber,
 				vh.Timestamp,
 				vh.Marker,
+				orientation,
 				media.Payload,
 			)
 			asked := takeVideoPLI(call, recoveryNeeded, lastVideoPLI, vh.Ssrc, time.Now())
@@ -1131,6 +1128,18 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			for _, unit := range units {
 				frame := unit.Data
+				if unit.Orientation != videoState.orientation {
+					videoState.orientation = unit.Orientation
+					if sink, ok := callVideoSink(call).(VideoOrientationSink); ok {
+						sink.SetOrientation(unit.Orientation)
+					}
+					log.Debug().
+						Int("orientation", unit.Orientation).
+						Msg("updated peer video orientation from RTP")
+					e.c.diag.Emit("video", map[string]any{
+						"event": "orientation", "orientation": unit.Orientation,
+					})
+				}
 				if videoWireFrame < videoWireFrameLimit {
 					e.c.diag.Emit("video_wire", map[string]any{
 						"event": "access_unit", "direction": "in", "call_id": callID,
@@ -1143,7 +1152,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				deliveredParticipantFrame := false
 				if call != nil {
 					deliveredParticipantFrame = call.dispatchParticipantVideoFrame(
-						participantVideoFrame(media, videoState.orientation, unit))
+						participantVideoFrame(media, unit))
 				}
 				if sink := callVideoSink(call); sink != nil {
 					if err := sink.WriteVideo(frame); err != nil {
@@ -1372,6 +1381,51 @@ func videoRtpDurationSamples(duration time.Duration) uint32 {
 	return samples
 }
 
+// mediaSenders are the keyed senders of our streams with their sequence numbers and
+// counters. A call keeps them for a media loop after the first: the keys and SSRCs are the
+// same, so numbers that began anew would repeat an SRTP keystream, and whoever heard the
+// first loop would drop the packets as old.
+type mediaSenders struct {
+	audio, video, appData *MediaPipeline
+	audioRtcp, videoRtcp  *mediaSrtcpSender
+	videoStream           *rtp.VideoRtpStream
+}
+
+// newMediaSenders builds the senders and attaches them to receivers, which rekeys them.
+func newMediaSenders(callKey []byte, selfLID, peerLID string, audioSSRC, videoSSRC, appDataSSRC uint32, receivers *participantReceiveRegistry, opts ...Option) (*mediaSenders, error) {
+	s := &mediaSenders{videoStream: rtp.NewVideoRtpStream(videoSSRC, defaultVideoRtpStepSamples)}
+	for _, p := range []struct {
+		name string
+		pipe **MediaPipeline
+		ssrc uint32
+	}{{"audio", &s.audio, audioSSRC}, {"video", &s.video, videoSSRC}, {"app-data", &s.appData, appDataSSRC}} {
+		pipe, err := NewMediaPipeline(callKey, selfLID, peerLID, p.ssrc, FrameSamples, opts...)
+		if err != nil {
+			return nil, err
+		}
+		if err = receivers.attachSendPipeline(pipe); err != nil {
+			return nil, fmt.Errorf("attach %s RTP sender: %w", p.name, err)
+		}
+		*p.pipe = pipe
+	}
+	for _, r := range []struct {
+		name    string
+		sender  **mediaSrtcpSender
+		ssrc    uint32
+		profile bool
+	}{{"audio", &s.audioRtcp, audioSSRC, false}, {"video", &s.videoRtcp, videoSSRC, true}} {
+		sender, err := newMediaSrtcpSender(callKey, selfLID, r.ssrc, r.profile)
+		if err != nil {
+			return nil, err
+		}
+		if err = receivers.attachSRTCPSender(sender); err != nil {
+			return nil, fmt.Errorf("attach %s SRTCP sender: %w", r.name, err)
+		}
+		*r.sender = sender
+	}
+	return s, nil
+}
+
 // videoSender packetizes encoded H.264 access units (Annex-B) into PT-97 RTP, E2E-SRTP
 // protects them with the video pipeline, and sends them to the relay. The send path is
 // fed encoded H.264 (e.g. from the VideoBridge / WebCodecs), not raw frames.
@@ -1391,6 +1445,8 @@ type videoSender struct {
 	sendGated        bool
 	keyframeRequired bool
 	requestIDR       func()
+	congestionAsked  time.Time   // the last key frame request for a congestion drop
+	congestionAsk    *time.Timer // the next one, held back by videoPLIInterval; nil: none
 	log              zerolog.Logger
 	diag             *diag.Recorder
 }
@@ -1398,13 +1454,19 @@ type videoSender struct {
 // videoPacketSender is the relay channel as the video sender uses it.
 type videoPacketSender interface {
 	Send(packet []byte) (int, error)
-	BufferedAmount() uint64
+	Backlog() (bytes uint64, wait time.Duration)
 }
 
-// videoCongestionBufferedBytes is the transport backlog past which an access unit
-// not yet started is dropped whole: WhatsApp's own
-// voip_settings.vid_rc.sctp_buffer_high_threshold_bytes.
-const videoCongestionBufferedBytes = 15000
+// The transport is congested, and an access unit not yet started is dropped whole, while its
+// backlog exceeds both limits. The bytes are WhatsApp's own
+// voip_settings.vid_rc.sctp_buffer_high_threshold_bytes, meant for a buffer without the
+// bytes in flight; the relay channel's has them, hence the wait: a key frame of 25 kB needs
+// four round trips on an SCTP association that has not sent as much yet, 600 ms at an RTT of
+// 150 ms.
+const (
+	videoCongestionBufferedBytes = 15000
+	videoCongestionWait          = 800 * time.Millisecond
+)
 
 type mediaSrtcpSender struct {
 	mu      sync.Mutex
@@ -1495,7 +1557,7 @@ func (s *mediaSrtcpSender) groupSenderReport(stats *rtp.RtcpSenderStats, nowMs u
 
 // participantVideoFrame is the frame handed to Call.OnParticipantVideoFrame for one
 // complete access unit; media is the packet of the same camera that completed or released it.
-func participantVideoFrame(media unprotectedParticipantMedia, orientation int, unit rtp.VideoAccessUnit) ParticipantVideoFrame {
+func participantVideoFrame(media unprotectedParticipantMedia, unit rtp.VideoAccessUnit) ParticipantVideoFrame {
 	return ParticipantVideoFrame{
 		ParticipantID: media.ParticipantID,
 		Sender:        media.UserJID,
@@ -1503,7 +1565,7 @@ func participantVideoFrame(media unprotectedParticipantMedia, orientation int, u
 		PID:           media.PID,
 		HasPID:        media.HasPID,
 		SSRC:          media.Header.Ssrc,
-		Orientation:   orientation,
+		Orientation:   unit.Orientation,
 		RTPTimestamp:  unit.RTPTimestamp,
 		AccessUnit:    unit.Data,
 	}
@@ -1666,7 +1728,7 @@ func (vs *videoSender) waitsForKeyframe() bool {
 	}
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
-	return vs.active && !vs.sendGated && vs.keyframeRequired
+	return vs.ch != nil && vs.active && !vs.sendGated && vs.keyframeRequired
 }
 
 // dropsUntilIDR reports whether the sender takes nothing but an IDR next, also while it is
@@ -1682,7 +1744,8 @@ func (vs *videoSender) dropsUntilIDR() bool {
 
 // send fragments one Annex-B access unit into PT-97 RTP packets (marker on the last) and
 // sends them to the relay. While the relay channel is congested the access unit is
-// dropped whole and video waits for the next IDR, which the source is asked for.
+// dropped whole and video waits for the next IDR, which the source is asked for, at most
+// once per videoPLIInterval: the IDR may meet the same congestion.
 func (vs *videoSender) send(au []byte, duration time.Duration) {
 	if vs == nil || len(au) == 0 {
 		return
@@ -1692,10 +1755,36 @@ func (vs *videoSender) send(au []byte, duration time.Duration) {
 			Uint32("ssrc", vs.ssrc).
 			Int("access_unit_bytes", len(au)).
 			Msg("relay channel congested, dropped video access unit and asked for an IDR")
-		if vs.requestIDR != nil {
-			vs.requestIDR()
-		}
+		vs.askAfterCongestion()
 	}
+}
+
+// askAfterCongestion asks the source for the IDR a congestion drop costs, now or once
+// videoPLIInterval is over since the last such request.
+func (vs *videoSender) askAfterCongestion() {
+	if vs.requestIDR == nil {
+		return
+	}
+	vs.mu.Lock()
+	if vs.congestionAsk != nil {
+		vs.mu.Unlock()
+		return
+	}
+	if early := videoPLIInterval - time.Since(vs.congestionAsked); early > 0 {
+		vs.congestionAsk = time.AfterFunc(early, func() {
+			vs.mu.Lock()
+			vs.congestionAsk = nil
+			vs.mu.Unlock()
+			if vs.waitsForKeyframe() {
+				vs.askAfterCongestion()
+			}
+		})
+		vs.mu.Unlock()
+		return
+	}
+	vs.congestionAsked = time.Now()
+	vs.mu.Unlock()
+	vs.requestIDR()
 }
 
 // sendLocked sends one access unit and reports whether a congestion drop needs a
@@ -1710,7 +1799,7 @@ func (vs *videoSender) sendLocked(au []byte, duration time.Duration) (askIDR boo
 		vs.keyframeRequired = true // the frames after this one refer to it
 		return false
 	}
-	if vs.ch.BufferedAmount() > videoCongestionBufferedBytes {
+	if backlog, wait := vs.ch.Backlog(); backlog > videoCongestionBufferedBytes && wait > videoCongestionWait {
 		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip/driver.rs#L586-L604
 		if !vs.active || vs.sendGated {
 			return false
