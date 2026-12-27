@@ -142,6 +142,11 @@ type engineCall struct {
 	inviteSelfDevice  groupCallDevice
 	invitePeerDevice  groupCallDevice
 
+	// entryID is the ID of the stanza of ours that gets us into the call: the offer that
+	// places it, or the accept of joinGroupCall. "" for a call that rang here. A refusal of
+	// that stanza ends the call (onCallAck).
+	entryID string
+
 	// accepted: this device sent (or is sending) its <accept>, or must not send one any
 	// more; EndLocally then refuses.
 	accepted bool
@@ -667,6 +672,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	m.creator = self
 	m.from = peerLID
 	m.direction = CallDirectionOutgoing
+	m.entryID = offer.AttrGetter().String("id")
 	m.rungDevices = append([]types.JID(nil), devices...)
 	m.localVideo = opts.Video
 	m.remoteVideo = opts.Video
@@ -682,7 +688,8 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 		"call_key_hex": hex.EncodeToString(callKey[:]),
 	})
 
-	if err := cli.DangerousInternals().SendNode(ctx, offer); err != nil {
+	if err := e.transmitCallNode(ctx, offer); err != nil {
+		e.finishCall(callID, "offer_failed")
 		return nil, fmt.Errorf("send offer: %w", err)
 	}
 	e.c.log.Info().Str("call_id", callID).Bool("video", opts.Video).Msg("offer sent; media starts when the relay endpoint arrives")
@@ -1330,29 +1337,10 @@ func (e *engine) applyVoipSettingsCodec(m *engineCall, node *waBinary.Node, call
 
 // onCallAck handles an <ack class="call"> node. For an outbound offer the relay
 // allocation arrives here (whatsmeow otherwise drops the ack), which is what lets the
-// caller bring up media. An error ack for the offer (or one that names no stanza) tears the
-// call down. A refusal of any other stanza of ours leaves the call as it is: the server can
-// refuse the accept of a call that runs, and one that does not run has groupMediaLimit or
-// the caller's terminate. So does one for an offer in a call that is active, which only asks
-// one more person (RingParticipant).
+// caller bring up media. An error ack is onCallRefused's.
 func (e *engine) onCallAck(ack *waBinary.Node) {
-	if errCode := ack.AttrGetter().String("error"); errCode != "" {
-		callID := ""
-		if en := findChild(ack, "error"); en != nil {
-			callID = en.AttrGetter().String("call-id")
-		}
-		refused := ack.AttrGetter().OptionalString("type")
-		e.mu.Lock()
-		m := e.calls[callID]
-		active := m != nil && m.call != nil && m.call.State() == CallPhaseActive
-		e.mu.Unlock()
-		if refused != "" && (refused != "offer" || active) {
-			e.c.log.Warn().Str("call_id", callID).Str("error_code", errCode).Str("type", refused).
-				Msg("the server refused a stanza of the call; the call goes on")
-			return
-		}
-		e.c.log.Warn().Str("call_id", callID).Str("error_code", errCode).Msg("call rejected by server")
-		e.finishCall(callID, "server:"+errCode)
+	if code := ack.AttrGetter().OptionalString("error"); code != "" {
+		e.onCallRefused(ack, code)
 		return
 	}
 	groupUpdate, isGroup, groupErr := signaling.ParseInitialGroupCallAck(ack)
@@ -1380,6 +1368,37 @@ func (e *engine) onCallAck(ack *waBinary.Node) {
 	}
 	e.mu.Unlock()
 	e.onRelay(callID, ack)
+}
+
+// onCallRefused handles an error ack. A refusal of the stanza that gets us into a call
+// (entryID) ends that call; the ack's ID says so, since it need not name the call [seen
+// live: a group offer refused with 411]. One that names the call ends it if it is for the
+// offer or names no kind of stanza. A refusal of any other stanza of ours leaves the call as
+// it is: the server can refuse the accept of a call that runs, and one that does not run has
+// groupMediaLimit or the caller's terminate. So does one for an offer in a call that is
+// active, which only asks one more person (RingParticipant).
+func (e *engine) onCallRefused(ack *waBinary.Node, code string) {
+	ag := ack.AttrGetter()
+	id, kind, callID := ag.OptionalString("id"), ag.OptionalString("type"), ""
+	if en := findChild(ack, "error"); en != nil {
+		callID = en.AttrGetter().OptionalString("call-id")
+	}
+	e.mu.Lock()
+	m := e.calls[callID]
+	ends := m != nil && (kind == "" || kind == "offer") && !(m.call != nil && m.call.State() == CallPhaseActive)
+	for entered, m := range e.calls {
+		if id != "" && m.entryID == id {
+			callID, ends = entered, true
+		}
+	}
+	e.mu.Unlock()
+	line := e.c.log.Warn().Str("call_id", callID).Str("error_code", code).Str("id", id).Str("type", kind)
+	if !ends {
+		line.Msg("the server refused a stanza; no call ends")
+		return
+	}
+	line.Msg("call rejected by server")
+	e.finishCall(callID, "server:"+code)
 }
 
 // onCallRaw inspects a raw <call> node before whatsmeow processes it. It returns true when

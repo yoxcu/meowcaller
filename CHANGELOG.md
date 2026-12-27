@@ -7,6 +7,13 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/ack — `implemented`
+
+- An error ack for the stanza that gets us into a call ends that call, by the ack's
+  stanza ID. Before, only an ack that named the call did: a group offer refused with 411
+  named none, and the call rang on. That such an ack carries our stanza ID is not seen
+  yet; the log line now shows the ID and the type.
+
 ### signaling/group — `implemented`
 
 - `BuildActiveGroupAccept` takes a `video` flag, and answering a video group

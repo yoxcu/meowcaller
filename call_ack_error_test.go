@@ -41,3 +41,38 @@ func TestErrorAckOnOfferEndsCall(t *testing.T) {
 		}
 	}
 }
+
+// The ack of a refused offer need not name the call [seen live: 411 for a group offer]: its
+// ID, the offer's, ends the call, 1:1 or group. The refusal of any other stanza, a ring in
+// a call that is not active yet among them, ends nothing.
+func TestErrorAckByStanzaID(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, kind string
+		ends           bool
+	}{
+		{"the offer", "OFFER", "offer", true},
+		{"the offer, without a type", "OFFER", "", true},
+		{"another offer", "RING", "offer", false},
+		{"another stanza", "OTHER", "", false},
+		{"no ID", "", "", false},
+	} {
+		for _, group := range []bool{false, true} {
+			eng, call := testEngineWithOutgoingCall()
+			eng.calls["CID"].entryID = "OFFER"
+			eng.calls["CID"].group = group
+			reason := ""
+			call.OnEnd(func(r string) { reason = r })
+			ack := &waBinary.Node{Tag: "ack", Attrs: waBinary.Attrs{"class": "call", "error": "411"}}
+			if tc.id != "" {
+				ack.Attrs["id"] = tc.id
+			}
+			if tc.kind != "" {
+				ack.Attrs["type"] = tc.kind
+			}
+			eng.onCallAck(ack)
+			if ended := call.State() == CallPhaseEnded; ended != tc.ends || ended && reason != "server:411" {
+				t.Errorf("%s, group %v: ended %v (%q)", tc.name, group, ended, reason)
+			}
+		}
+	}
+}
