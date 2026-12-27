@@ -61,43 +61,83 @@ func TestRelayIsAskedAgainWhenAMemberIsHeard(t *testing.T) {
 	expect("the second is heard again", 300*time.Millisecond, both)
 }
 
-// An allocate that adds a member waits for the key of the roster that brought them, a second at
-// most, however many join meanwhile; nothing else waits.
+// The relay is asked for a member who joined once the key of the roster that brought them is
+// there, or a second has passed, whoever else joins or leaves meanwhile; nobody else waits.
 func TestHoldJoin(t *testing.T) {
 	here := &relayEndpoint{relayName: "x", addresses: []relayAddress{{ipv4: relayA, port: 3478}}}
 	moved := &relayEndpoint{relayName: "y", addresses: []relayAddress{{ipv4: relayB, port: 3478}}}
+	type p = []uint32
 	type step struct {
 		ms      int
 		at      *relayEndpoint
 		tx, key uint32
-		pids    []uint32
+		roster  p
+		asked   p
 		wait    int // ms
 	}
 	for name, steps := range map[string][]step{
-		"nobody added":              {{0, here, 6, 5, []uint32{2}, 0}},
-		"somebody left":             {{0, here, 6, 5, nil, 0}},
-		"key first":                 {{0, here, 6, 6, []uint32{2, 3}, 0}},
-		"then the key":              {{0, here, 6, 5, []uint32{2, 3}, 1000}, {150, here, 6, 6, []uint32{2, 3}, 0}},
-		"no key":                    {{0, here, 6, 5, []uint32{2, 3}, 1000}, {400, here, 6, 5, []uint32{2, 3}, 600}, {1000, here, 6, 5, []uint32{2, 3}, 0}},
-		"another joins":             {{0, here, 6, 5, []uint32{2, 3}, 1000}, {100, here, 7, 5, []uint32{2, 3, 4}, 900}, {150, here, 7, 6, []uint32{2, 3, 4}, 850}, {200, here, 7, 7, []uint32{2, 3, 4}, 0}},
-		"a later roster adds none":  {{0, here, 6, 5, []uint32{2, 3}, 1000}, {100, here, 7, 5, []uint32{2, 3}, 900}, {150, here, 7, 6, []uint32{2, 3}, 0}},
-		"another leaves":            {{0, here, 6, 5, []uint32{2, 3}, 1000}, {100, here, 7, 5, []uint32{3}, 900}, {150, here, 7, 7, []uint32{3}, 0}},
-		"the new one leaves":        {{0, here, 6, 5, []uint32{2, 3}, 1000}, {100, here, 7, 5, []uint32{2}, 0}, {900, here, 8, 5, []uint32{2, 3}, 1000}},
-		"the relay moves meanwhile": {{0, here, 6, 5, []uint32{2, 3}, 1000}, {100, moved, 7, 5, []uint32{2, 3}, 0}},
+		"nobody added":  {{0, here, 6, 5, p{2}, p{2}, 0}},
+		"somebody left": {{0, here, 6, 5, nil, nil, 0}},
+		"key first":     {{0, here, 6, 6, p{2, 3}, p{2, 3}, 0}},
+		"then the key":  {{0, here, 6, 5, p{2, 3}, p{2}, 1000}, {150, here, 6, 6, p{2, 3}, p{2, 3}, 0}},
+		"no key": {{0, here, 6, 5, p{2, 3}, p{2}, 1000}, {400, here, 6, 5, p{2, 3}, p{2}, 600},
+			{1000, here, 6, 5, p{2, 3}, p{2, 3}, 0}},
+		"another joins": {{0, here, 6, 5, p{2, 3}, p{2}, 1000}, {100, here, 7, 5, p{2, 3, 4}, p{2}, 900},
+			{150, here, 7, 6, p{2, 3, 4}, p{2, 3}, 950}, {200, here, 7, 7, p{2, 3, 4}, p{2, 3, 4}, 0}},
+		"another joins, no key": {{0, here, 6, 5, p{2, 3}, p{2}, 1000}, {100, here, 7, 5, p{2, 3, 4}, p{2}, 900},
+			{1000, here, 7, 5, p{2, 3, 4}, p{2, 3}, 100}, {1100, here, 7, 5, p{2, 3, 4}, p{2, 3, 4}, 0}},
+		"another joins and leaves": {{0, here, 6, 5, p{2, 3}, p{2}, 1000}, {100, here, 7, 5, p{2, 3, 4}, p{2}, 900},
+			{150, here, 8, 5, p{2, 3}, p{2}, 850}, {200, here, 8, 6, p{2, 3}, p{2, 3}, 0}},
+		"a later roster adds none": {{0, here, 6, 5, p{2, 3}, p{2}, 1000}, {100, here, 7, 5, p{2, 3}, p{2}, 900},
+			{150, here, 7, 6, p{2, 3}, p{2, 3}, 0}},
+		"another leaves":            {{0, here, 6, 5, p{2, 3}, p{2}, 1000}, {100, here, 7, 5, p{3}, nil, 900}, {150, here, 7, 7, p{3}, p{3}, 0}},
+		"the new one leaves":        {{0, here, 6, 5, p{2, 3}, p{2}, 1000}, {100, here, 7, 5, p{2}, p{2}, 0}, {900, here, 8, 5, p{2, 3}, p{2}, 1000}},
+		"the relay moves meanwhile": {{0, here, 6, 5, p{2, 3}, p{2}, 1000}, {100, moved, 7, 5, p{2, 3}, p{2, 3}, 0}},
 	} {
-		s := groupRelayAllocateState{hasGroup: true, endpoint: here.addresses[0], pids: []uint32{2}}
+		s := groupRelayAllocateState{hasGroup: true, endpoint: here.addresses[0], pids: p{2}}
 		start := time.Unix(1000, 0)
 		for i, st := range steps {
-			got := s.HoldJoin(st.at, st.tx, st.key, st.pids, start.Add(time.Duration(st.ms)*time.Millisecond))
-			if want := time.Duration(st.wait) * time.Millisecond; got != want {
-				t.Errorf("%s: step %d waits %v, want %v", name, i, got, want)
+			asked, wait := s.HoldJoin(st.at, st.tx, st.key, st.roster, start.Add(time.Duration(st.ms)*time.Millisecond))
+			if want := time.Duration(st.wait) * time.Millisecond; wait != want || !slices.Equal(asked, st.asked) {
+				t.Errorf("%s: step %d asks for %v and waits %v, want %v and %v", name, i, asked, wait, st.asked, want)
 			}
 		}
 	}
 	first := groupRelayAllocateState{}
-	if wait := first.HoldJoin(here, 6, 5, []uint32{2}, time.Unix(1000, 0)); wait != 0 {
-		t.Errorf("the first allocate waits %v", wait)
+	if asked, wait := first.HoldJoin(here, 6, 5, p{2}, time.Unix(1000, 0)); wait != 0 || !slices.Equal(asked, p{2}) {
+		t.Errorf("the first allocate is for %v and waits %v", asked, wait)
 	}
+}
+
+// A second member who joins while the first one's key is awaited does not delay the first, nor
+// what the relay is asked once that one is heard.
+func TestSecondJoinDoesNotDelayTheFirst(t *testing.T) {
+	gt := newGroupVideoTest(t)
+	gt.members(3, gt.a.device)
+	var last string
+	gt.allocates(gt.ch, &last, 1200*time.Millisecond)
+	expect := func(when string, wait time.Duration, want ...[]uint32) {
+		gt.Helper()
+		if got := gt.allocates(gt.ch, &last, wait); fmt.Sprint(got) != fmt.Sprint(want) {
+			gt.Errorf("%s: allocates for %v, want %v", when, got, want)
+		}
+	}
+	key := func(transactionID uint32) {
+		gt.Helper()
+		if err := gt.eng.installGroupEpoch("CID", transactionID, iota32(), GroupKeyOurs); err != nil {
+			gt.Fatal(err)
+		}
+	}
+	gt.members(4, gt.a.device, gt.b.device)
+	expect("one joins", 100*time.Millisecond)
+	gt.members(5, gt.a.device, gt.b.device, mediaTestJID("444", 0))
+	expect("another joins", 100*time.Millisecond)
+	key(4)
+	expect("the first one's key", 200*time.Millisecond, []uint32{2, 3})
+	gt.receive(gt.b.picture(97, true)...)
+	expect("the first is heard", 200*time.Millisecond, []uint32{2, 3})
+	key(5)
+	expect("the second one's key", 200*time.Millisecond, []uint32{2, 3, 4})
 }
 
 // In the running call: the members the relay knows are kept while the new one's key is

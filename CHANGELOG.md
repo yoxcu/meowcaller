@@ -31,11 +31,11 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   member went out with the roster, before that member was at the relay, and all repeats
   had its transaction ID. That this is why a second member at times got none of our
   media is a guess.
-- An allocate that adds a member waits until the key for that member is installed, at
-  most a second, while the last one goes on. Before, the relay was asked at once to
-  forward our media to them, which for some 0.1 s was under a key they never had.
-  Nothing waits when nobody is added, when the relay moves, and for the first
-  allocate.
+- The relay is asked for a member who joins once the key for them is installed, or after
+  a second. Before, it was asked at once to forward our media to them, which for some
+  0.1 s was under a key they never had. Each waits for their own key only, whoever else
+  joins or leaves, and the others stay supplied. Nobody waits when the relay moves, and
+  for the first allocate.
 - The relay's answer to an allocate is logged: once for each new one that it accepts,
   and an error with its code and the number of members asked for. Nothing else
   follows from an error yet.

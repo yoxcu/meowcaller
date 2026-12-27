@@ -695,7 +695,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	defer audienceTimer.Stop()
 	audioReceivers.onAudience(func() {
 		audienceTimer.Reset(audienceSettle)
-		refreshRelay() // an allocate may wait for the key
+		refreshRelay() // a member may wait for the key
 	})
 	defer audioReceivers.onAudience(nil)
 	var arrivals atomic.Uint64 // of members the relay was asked for
@@ -708,12 +708,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	holdOver.Stop()
 	defer holdOver.Stop()
 	allocateGroup := func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (bool, error) {
-		pids := connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID)
-		if wait := allocateState.HoldJoin(
-			endpoint, roster.TransactionID, audioReceivers.KeyTransactionID(), pids, time.Now(),
-		); wait > 0 {
+		pids, wait := allocateState.HoldJoin(
+			endpoint, roster.TransactionID, audioReceivers.KeyTransactionID(),
+			connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID), time.Now(),
+		)
+		if wait > 0 {
 			holdOver.Reset(wait)
-			return false, nil
 		}
 		var tx [12]byte
 		if _, err := rand.Read(tx[:]); err != nil {
