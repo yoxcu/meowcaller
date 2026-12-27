@@ -65,6 +65,7 @@ func TestGroupRelayAllocateStateCarriesParticipantSubscriptions(t *testing.T) {
 		streamSSRCs,
 		appDataSSRC,
 		pids,
+		0,
 		transactionID,
 		func(packet []byte) error {
 			sent = bytes.Clone(packet)
@@ -99,7 +100,7 @@ func TestGroupRelayAllocateSendFailureDoesNotCommitRotation(t *testing.T) {
 	}
 	sendErr := errors.New("relay unavailable")
 	changed, err := state.ApplyWithSubscriptions(
-		endpoint, relayUpdate, [9]uint32{}, 0, nil, [12]byte{},
+		endpoint, relayUpdate, [9]uint32{}, 0, nil, 0, [12]byte{},
 		func([]byte) error { return sendErr },
 	)
 	if !errors.Is(err, sendErr) || changed {

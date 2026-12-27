@@ -71,6 +71,7 @@ type RtcpSenderStats struct {
 	PacketsSent  uint32
 	OctetsSent   uint32
 	RtpTimestamp uint32
+	LastSequence uint16 // of the last packet; no part of a report
 }
 
 // RtcpReceptionReport is the RFC 3550 receive-stream state carried in a Sender or Receiver
@@ -483,6 +484,39 @@ func RtcpPackets(data []byte) iter.Seq[[]byte] {
 			data = data[size:]
 		}
 	}
+}
+
+// RtcpReceptionReportOn is the last report block about the stream ssrc in the Sender and Receiver
+// Reports of a compound RTCP packet, without what WhatsApp appends to a block. That differs in
+// size by the kind of call and is not known for several blocks, so the block is looked for by
+// its SSRC.
+func RtcpReceptionReportOn(data []byte, ssrc uint32) (report RtcpReceptionReport, ok bool) {
+	for packet := range RtcpPackets(data) {
+		head := 8
+		switch packet[1] {
+		case RtcpPtSr:
+			head = 28
+		case RtcpPtRr:
+		default:
+			continue
+		}
+		for at := head; at+24 <= len(packet); at += 4 {
+			block := packet[at:]
+			if binary.BigEndian.Uint32(block) != ssrc {
+				continue
+			}
+			report, ok = RtcpReceptionReport{
+				Ssrc: ssrc, FractionLost: block[4],
+				CumulativeLost:             int32(binary.BigEndian.Uint32(block[4:])<<8) >> 8,
+				ExtendedHighestSequence:    binary.BigEndian.Uint32(block[8:]),
+				Jitter:                     binary.BigEndian.Uint32(block[12:]),
+				LastSenderReport:           binary.BigEndian.Uint32(block[16:]),
+				DelaySinceLastSenderReport: binary.BigEndian.Uint32(block[20:]),
+			}, true
+			break
+		}
+	}
+	return report, ok
 }
 
 // RtcpFeedback is an RTCP packet's payload type with the format of a feedback packet

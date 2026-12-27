@@ -301,6 +301,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	// A hangup ends the receive loop also on a relay that sends nothing (any more).
 	defer context.AfterFunc(ctx, func() { ch.close(ctx.Err()) })()
 	relayNudge := make(chan struct{}, 1)
+	refreshRelay := func() {
+		select {
+		case relayNudge <- struct{}{}:
+		default: // one is waiting already
+		}
+	}
 	e.mu.Lock()
 	if m := e.calls[callID]; m != nil {
 		m.relayNudge = relayNudge
@@ -687,9 +693,28 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	})
 	audienceTimer.Stop()
 	defer audienceTimer.Stop()
-	audioReceivers.onAudience(func() { audienceTimer.Reset(audienceSettle) })
+	audioReceivers.onAudience(func() {
+		audienceTimer.Reset(audienceSettle)
+		refreshRelay() // a member may wait for the key
+	})
 	defer audioReceivers.onAudience(nil)
+	var arrivals atomic.Uint64 // of members the relay was asked for
+	audioReceivers.onArrival(func() {
+		arrivals.Add(1)
+		refreshRelay()
+	})
+	defer audioReceivers.onArrival(nil)
+	holdOver := time.AfterFunc(groupJoinKeyWait, refreshRelay)
+	holdOver.Stop()
+	defer holdOver.Stop()
 	allocateGroup := func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (bool, error) {
+		pids, wait := allocateState.HoldJoin(
+			endpoint, roster.TransactionID, audioReceivers.KeyTransactionID(),
+			connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID), time.Now(),
+		)
+		if wait > 0 {
+			holdOver.Reset(wait)
+		}
 		var tx [12]byte
 		if _, err := rand.Read(tx[:]); err != nil {
 			return false, fmt.Errorf("generate group relay transaction ID: %w", err)
@@ -699,7 +724,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			roster.Relay,
 			streamSsrcs,
 			appDataSelfSsrc,
-			connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID),
+			pids,
+			arrivals.Load(),
 			tx,
 			func(packet []byte) error {
 				_, err := send(packet)
@@ -938,6 +964,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		}
 	}
 	fromRelay := relayFeedback{ours: videoSelfSsrc, log: log}
+	fromMembers := memberReception{log: log, ours: []ownStream{
+		{"audio", ssrc, txPipe}, {"video", videoSelfSsrc, txVideoPipe},
+	}}
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -961,11 +990,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					delete(appDataReceivers, receiver)
 				}
 			}
+			fromMembers.retain(time.Now(), audioReceivers.ActivePIDs())
 			rosterGeneration = currentRosterGeneration
 			hasRosterGeneration = true
 		}
 		relayRx.Add(1)
 		fromRelay.flush(time.Now())
+		fromMembers.flush(time.Now())
 		rawPkt := buf[:n]
 		pkt, groupWrapped, groupValid := relay.UnwrapGroupForwardingPacket(rawPkt)
 		if !groupValid {
@@ -1009,11 +1040,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			if rtcpIn++; rtcpIn == 1 {
 				log.Info().Uint32("ssrc", senderSsrc).Uint32("index", index).Msg("first authenticated peer SRTCP received")
 			}
+			pid, _ := audioReceivers.streamOwner(senderSsrc)
+			fromMembers.take(pid, plain)
 			keyframe := rtp.RtcpRequestsKeyframe(plain, videoSelfSsrc)
 			if keyframe {
 				// Our video goes on until the IDR: the others can still decode it.
 				vsender.peerRequestedKeyframe()
-				pid, _ := audioReceivers.streamOwner(senderSsrc)
 				log.Debug().Uint32("video_ssrc", videoSelfSsrc).Uint32("ssrc", senderSsrc).Uint32("pid", pid).
 					Msg("peer requested a video keyframe")
 			}
@@ -1028,6 +1060,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			})
 			continue
 		case relay.RelayPacketStun:
+			if answer, pids, news := allocateState.Answered(pkt); news {
+				if answer.messageType == stun.MsgAllocateSuccess {
+					log.Info().Int("pids", pids).Msg("the relay accepted our allocate")
+				} else {
+					log.Warn().Uint16("code", answer.code).Int("pids", pids).Msg("the relay refused our allocate")
+				}
+			}
 			mt, isStun := stun.StunMessageType(pkt)
 			if isStun && mt == stun.MsgBindingRequest {
 				resp, answered, err := allocateState.SendBindingSuccess(pkt, func(packet []byte) error {

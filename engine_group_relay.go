@@ -7,10 +7,20 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/stun"
 )
+
+// groupJoinKeyWait is how long an allocate that adds a member waits for the member's key.
+const groupJoinKeyWait = time.Second
+
+// groupJoin is a member the relay is not yet asked for.
+type groupJoin struct {
+	since         time.Time
+	transactionID uint32 // of the first roster we saw them in, and of the key they wait for
+}
 
 type groupRelayAllocateState struct {
 	mu            sync.RWMutex
@@ -18,10 +28,19 @@ type groupRelayAllocateState struct {
 	key           []byte
 	endpoint      relayAddress // where the group allocation went
 	transactionID uint32
-	provisional   bool     // of a relay the offer named (groupCallRelay)
-	pids          []uint32 // whose streams it asks for
+	provisional   bool                 // of a relay the offer named (groupCallRelay)
+	pids          []uint32             // whose streams it asks for
+	arrivals      uint64               // the members heard for the first time before it went out
+	joining       map[uint32]groupJoin // by PID, of the latest roster
+	answer        allocateAnswer       // the relay's latest to packet
 	hasGroup      bool
 	hbhFECSSRCs   [2]uint32
+}
+
+// allocateAnswer is what the relay says to an allocate; the zero value is nothing yet.
+type allocateAnswer struct {
+	messageType uint16 // stun.MsgAllocateSuccess or MsgAllocateError
+	code        uint16 // of an error, 0 if it names none
 }
 
 func newGroupRelayAllocateStateWithHBHFEC(
@@ -53,12 +72,52 @@ func (s *groupRelayAllocateState) SendCurrent(send func([]byte) error) error {
 	return send(s.packet)
 }
 
+// HoldJoin takes from the roster of transactionID the members to ask the relay for now: all
+// but those who joined and whose key is still to come. keyTransactionID is the newest installed
+// one; until then our media goes out under a key they never had. Each waits for the key of the
+// roster that brought them, groupJoinKeyWait at most, whoever else joins or leaves. wait is
+// when the next one's time is up, 0: nobody waits.
+func (s *groupRelayAllocateState) HoldJoin(
+	endpoint *relayEndpoint,
+	transactionID, keyTransactionID uint32,
+	participantPIDs []uint32,
+	now time.Time,
+) (pids []uint32, wait time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasGroup || s.endpoint != endpoint.addresses[0] {
+		s.joining = nil
+		return participantPIDs, 0
+	}
+	joining := make(map[uint32]groupJoin)
+	for _, pid := range participantPIDs {
+		if !slices.Contains(s.pids, pid) {
+			join, known := s.joining[pid]
+			if !known {
+				join = groupJoin{since: now, transactionID: transactionID}
+			}
+			joining[pid] = join
+			left := groupJoinKeyWait - now.Sub(join.since)
+			if keyTransactionID < join.transactionID && left > 0 {
+				if wait == 0 || left < wait {
+					wait = left
+				}
+				continue
+			}
+		}
+		pids = append(pids, pid)
+	}
+	s.joining = joining
+	return pids, wait
+}
+
 func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	endpoint *relayEndpoint,
 	relayUpdate *groupCallRelay,
 	streamSSRCs [9]uint32,
 	appDataSSRC uint32,
 	participantPIDs []uint32,
+	arrivals uint64,
 	transactionID [12]byte,
 	send func([]byte) error,
 ) (bool, error) {
@@ -73,9 +132,11 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 		return false, fmt.Errorf("meowcaller: active relay endpoint is incomplete")
 	}
 	// A member's PID can come without a new relay allocation; the relay forwards their
-	// streams only once we ask for them.
+	// streams only once we ask for them. It may have been asked before the member was there,
+	// and what it does with a repeated transaction is not known: a fresh one follows once the
+	// member is heard.
 	if s.hasGroup && relayUpdate.TransactionID <= s.transactionID && relayUpdate.provisional == s.provisional &&
-		s.endpoint == endpoint.addresses[0] && slices.Equal(s.pids, participantPIDs) {
+		s.endpoint == endpoint.addresses[0] && slices.Equal(s.pids, participantPIDs) && s.arrivals == arrivals {
 		return false, nil
 	}
 	if len(relayUpdate.Key) == 0 {
@@ -115,8 +176,35 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	s.endpoint = endpoint.addresses[0]
 	s.transactionID, s.provisional = relayUpdate.TransactionID, relayUpdate.provisional
 	s.pids = slices.Clone(participantPIDs)
+	s.arrivals = arrivals
+	s.answer = allocateAnswer{}
 	s.hasGroup = true
 	return true, nil
+}
+
+// Answered takes a packet from the relay. news reports whether it is an answer to the current
+// allocate that differs from the one before: the repeats are answered too, always alike. pids
+// is how many members that allocate asks for.
+func (s *groupRelayAllocateState) Answered(packet []byte) (answer allocateAnswer, pids int, news bool) {
+	answer.messageType, _ = stun.StunMessageType(packet)
+	if answer.messageType != stun.MsgAllocateSuccess && answer.messageType != stun.MsgAllocateError {
+		return answer, 0, false
+	}
+	answered, ok := stun.StunTransactionID(packet)
+	if !ok {
+		return answer, 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if asked, _ := stun.StunTransactionID(s.packet); !bytes.Equal(answered, asked) {
+		return answer, 0, false
+	}
+	if answer.messageType == stun.MsgAllocateError {
+		answer.code, _ = stun.ParseStunErrorCode(packet)
+	}
+	news = answer != s.answer
+	s.answer = answer
+	return answer, len(s.pids), news
 }
 
 func buildRelayBindingSuccess(request, integrityKey []byte) ([]byte, bool) {
@@ -256,7 +344,7 @@ func (r *groupCallRelay) moveTarget(current *relayEndpoint) (*relayEndpoint, err
 var errGroupRelayLost = errors.New("meowcaller: lost the group call's relay")
 
 // allocateGroupRelay sends the allocate for a roster's relay at endpoint through send, if
-// that is news to the relay.
+// that is news to the relay. Who waits for a key (HoldJoin) is not in it.
 type allocateGroupRelay func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (sent bool, err error)
 
 // refreshGroupRelay brings the media in line with the relay the call's roster names. It

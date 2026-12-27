@@ -41,6 +41,19 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   Video waits for a fresh IDR. A failed reconnect ends the media, which ends
   the call and terminates the peer. A group update with a relay wakes the
   refresh at once instead of on the next 1 s keepalive.
+- The allocate goes out once more, with a transaction ID of its own, when the first
+  authenticated packet under a new PID arrives. Before, the only one that named a new
+  member went out with the roster, before that member was at the relay, and all repeats
+  had its transaction ID. That this is why a second member at times got none of our
+  media is a guess.
+- The relay is asked for a member who joins once the key for them is installed, or after
+  a second. Before, it was asked at once to forward our media to them, which for some
+  0.1 s was under a key they never had. Each waits for their own key only, whoever else
+  joins or leaves, and the others stay supplied. Nobody waits when the relay moves, and
+  for the first allocate.
+- The relay's answer to an allocate is logged: once for each new one that it accepts,
+  and an error with its code and the number of members asked for. Nothing else
+  follows from an error yet.
 
 ### engine/group-rekey — `implemented`
 
@@ -77,6 +90,9 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   way round, and `DeriveHbhSrtcpKeys` uses the RTCP labels, both after whatsapp-rust
   and its vectors. Nothing used the old derivation.
 - The line about a member's key frame request names their PID.
+- Group calls log what each member reports about our audio and video (`member's
+  reception of us`), or that they report nothing: 2, 5, 10 and 20 s after a join and
+  then once a minute. `rtp.RtcpReceptionReportOn` reads such a report.
 
 ### engine/video — `implemented`
 

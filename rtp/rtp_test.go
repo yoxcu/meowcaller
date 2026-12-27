@@ -574,3 +574,39 @@ func TestSplitCarriedAudio(t *testing.T) {
 		}
 	}
 }
+
+// A report about a stream is found in each form we know, behind another stream's too, and
+// nothing is made up from other packets.
+func TestRtcpReceptionReportOn(t *testing.T) {
+	const ours, other = 0x55556666, 0x11112222
+	want := RtcpReceptionReport{Ssrc: ours, FractionLost: 200, CumulativeLost: -5, ExtendedHighestSequence: 0x1fffe,
+		Jitter: 3, LastSenderReport: 4, DelaySinceLastSenderReport: 5}
+	stats, cname := &RtcpSenderStats{PacketsSent: ours}, &[WhatsappRtcpCnameLen]byte{}
+	group := BuildGroupSenderReport(other, stats, 1, &want, RTCPGroupReportExtension{})
+	two := BuildGroupSenderReport(other, nil, 1, &RtcpReceptionReport{Ssrc: other}, RTCPGroupReportExtension{})
+	two = append(two, group[28:]...)
+	two[0]++
+	two[3] += byte(len(group)-28) / 4
+	for name, packet := range map[string][]byte{
+		"group":        group,
+		"1:1":          BuildSenderReportWithSdesAndReception(other, stats, 1, cname, &want, true),
+		"1:1 receiver": BuildSenderReportWithSdesAndReception(other, nil, 1, cname, &want, true),
+		"second block": two,
+		"compound":     append(BuildGroupSenderReport(other, nil, 1, nil, RTCPGroupReportExtension{}), group...),
+	} {
+		if got, ok := RtcpReceptionReportOn(packet, ours); !ok || got != want {
+			t.Errorf("%s: %+v, %v", name, got, ok)
+		}
+	}
+	pli := BuildPictureLossIndication(other, ours, true)
+	for name, packet := range map[string][]byte{
+		"no block": BuildSenderReportWithSdes(ours, stats, 1, cname, true),
+		"PLI":      append(pli[:], make([]byte, 24)...),
+		"cut":      group[:len(group)-4],
+		"empty":    nil,
+	} {
+		if got, ok := RtcpReceptionReportOn(packet, ours); ok {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
