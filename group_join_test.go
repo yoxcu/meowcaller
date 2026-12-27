@@ -129,3 +129,35 @@ func TestJoinReachesTheRelayWithItsKey(t *testing.T) {
 		t.Fatalf("allocates %v without a key, want one for the member", got)
 	}
 }
+
+// The relay's answer to an allocate is logged once per allocate, an error with its code; that
+// to an earlier one is not.
+func TestRelayAnswerToAnAllocateIsLogged(t *testing.T) {
+	gt := newGroupVideoTest(t)
+	var current string
+	gt.allocates(gt.ch, &current, 1200*time.Millisecond)
+	answer := func(kind uint16, tx string, attrs ...byte) {
+		gt.receive(stun.EncodeStunRequest(kind, [12]byte([]byte(tx)), attrs, []byte("key"), false))
+	}
+	expect := func(what string, accepted, refused int) {
+		gt.Helper()
+		gt.sent(100 * time.Millisecond)
+		if a, r := gt.log.count("accepted our allocate", `"pids":2`), gt.log.count("refused our allocate", `"code":486,"pids":2`); a != accepted || r != refused {
+			gt.Errorf("%s: %d lines of success and %d of an error, want %d and %d", what, a, r, accepted, refused)
+		}
+	}
+	answer(stun.MsgAllocateSuccess, "another one.")
+	expect("an answer to another allocate", 0, 0)
+	answer(stun.MsgAllocateSuccess, current)
+	answer(stun.MsgAllocateSuccess, current)
+	expect("two answers", 1, 0)
+	before := current
+	gt.receive(gt.a.pli(gt.ours))
+	gt.allocates(gt.ch, &current, 200*time.Millisecond)
+	answer(stun.MsgAllocateSuccess, before)
+	expect("a late answer", 1, 0)
+	refusal := []byte{0, 9, 0, 4, 0, 0, 4, 86}
+	answer(stun.MsgAllocateError, current, refusal...)
+	answer(stun.MsgAllocateError, current, refusal...)
+	expect("an error", 1, 1)
+}

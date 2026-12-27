@@ -26,7 +26,6 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   Video waits for a fresh IDR. A failed reconnect ends the media, which ends
   the call and terminates the peer. A group update with a relay wakes the
   refresh at once instead of on the next 1 s keepalive.
-
 - The allocate goes out once more, with a transaction ID of its own, when the first
   authenticated packet under a new PID arrives. Before, the only one that named a new
   member went out with the roster, before that member was at the relay, and all repeats
@@ -37,6 +36,9 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   forward our media to them, which for some 0.1 s was under a key they never had.
   Nothing waits when nobody is added, when the relay moves, and for the first
   allocate.
+- The relay's answer to an allocate is logged: once for each new one that it accepts,
+  and an error with its code and the number of members asked for. Nothing else
+  follows from an error yet.
 
 ### engine/group-rekey — `implemented`
 

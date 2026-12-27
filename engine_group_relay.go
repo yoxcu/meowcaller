@@ -33,8 +33,15 @@ type groupRelayAllocateState struct {
 	pids          []uint32       // whose streams it asks for
 	arrivals      uint64         // the members heard for the first time before it went out
 	hold          *groupJoinHold // nil: nothing waits
+	answer        allocateAnswer // the relay's latest to packet
 	hasGroup      bool
 	hbhFECSSRCs   [2]uint32
+}
+
+// allocateAnswer is what the relay says to an allocate; the zero value is nothing yet.
+type allocateAnswer struct {
+	messageType uint16 // stun.MsgAllocateSuccess or MsgAllocateError
+	code        uint16 // of an error, 0 if it names none
 }
 
 func newGroupRelayAllocateStateWithHBHFEC(
@@ -165,8 +172,34 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	s.pids = slices.Clone(participantPIDs)
 	s.arrivals = arrivals
 	s.hold = nil
+	s.answer = allocateAnswer{}
 	s.hasGroup = true
 	return true, nil
+}
+
+// Answered takes a packet from the relay. news reports whether it is an answer to the current
+// allocate that differs from the one before: the repeats are answered too, always alike. pids
+// is how many members that allocate asks for.
+func (s *groupRelayAllocateState) Answered(packet []byte) (answer allocateAnswer, pids int, news bool) {
+	answer.messageType, _ = stun.StunMessageType(packet)
+	if answer.messageType != stun.MsgAllocateSuccess && answer.messageType != stun.MsgAllocateError {
+		return answer, 0, false
+	}
+	answered, ok := stun.StunTransactionID(packet)
+	if !ok {
+		return answer, 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if asked, _ := stun.StunTransactionID(s.packet); !bytes.Equal(answered, asked) {
+		return answer, 0, false
+	}
+	if answer.messageType == stun.MsgAllocateError {
+		answer.code, _ = stun.ParseStunErrorCode(packet)
+	}
+	news = answer != s.answer
+	s.answer = answer
+	return answer, len(s.pids), news
 }
 
 func buildRelayBindingSuccess(request, integrityKey []byte) ([]byte, bool) {

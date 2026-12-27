@@ -1054,6 +1054,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			})
 			continue
 		case relay.RelayPacketStun:
+			if answer, pids, news := allocateState.Answered(pkt); news {
+				if answer.messageType == stun.MsgAllocateSuccess {
+					log.Info().Int("pids", pids).Msg("the relay accepted our allocate")
+				} else {
+					log.Warn().Uint16("code", answer.code).Int("pids", pids).Msg("the relay refused our allocate")
+				}
+			}
 			mt, isStun := stun.StunMessageType(pkt)
 			if isStun && mt == stun.MsgBindingRequest {
 				resp, answered, err := allocateState.SendBindingSuccess(pkt, func(packet []byte) error {
