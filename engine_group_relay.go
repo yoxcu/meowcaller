@@ -7,10 +7,21 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/stun"
 )
+
+// groupJoinKeyWait is how long an allocate that adds a member waits for the member's key.
+const groupJoinKeyWait = time.Second
+
+// groupJoinHold is an allocate that waits for the key of who joined.
+type groupJoinHold struct {
+	since         time.Time
+	pids          []uint32 // of the latest roster
+	transactionID uint32   // of the roster that brought the last of them, and of the key awaited
+}
 
 type groupRelayAllocateState struct {
 	mu            sync.RWMutex
@@ -18,9 +29,10 @@ type groupRelayAllocateState struct {
 	key           []byte
 	endpoint      relayAddress // where the group allocation went
 	transactionID uint32
-	provisional   bool     // of a relay the offer named (groupCallRelay)
-	pids          []uint32 // whose streams it asks for
-	arrivals      uint64   // the members heard for the first time before it went out
+	provisional   bool           // of a relay the offer named (groupCallRelay)
+	pids          []uint32       // whose streams it asks for
+	arrivals      uint64         // the members heard for the first time before it went out
+	hold          *groupJoinHold // nil: nothing waits
 	hasGroup      bool
 	hbhFECSSRCs   [2]uint32
 }
@@ -52,6 +64,38 @@ func (s *groupRelayAllocateState) SendCurrent(send func([]byte) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return send(s.packet)
+}
+
+// HoldJoin is how long the allocate for the roster of transactionID still has to wait, 0: not
+// at all. One that adds a member waits for the member's key, of which keyTransactionID is the
+// newest installed: until then our media goes out under a key the member never had. The relay
+// goes on with the last allocate meanwhile. Whoever joins during the wait does not prolong it.
+func (s *groupRelayAllocateState) HoldJoin(
+	endpoint *relayEndpoint,
+	transactionID, keyTransactionID uint32,
+	participantPIDs []uint32,
+	now time.Time,
+) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	addTo := func(pids []uint32) bool {
+		return slices.ContainsFunc(participantPIDs, func(pid uint32) bool { return !slices.Contains(pids, pid) })
+	}
+	if !s.hasGroup || s.endpoint != endpoint.addresses[0] || !addTo(s.pids) {
+		s.hold = nil
+		return 0
+	}
+	if s.hold == nil {
+		s.hold = &groupJoinHold{since: now}
+	}
+	if addTo(s.hold.pids) {
+		s.hold.transactionID = transactionID
+	}
+	s.hold.pids = slices.Clone(participantPIDs)
+	if keyTransactionID >= s.hold.transactionID {
+		return 0
+	}
+	return max(0, groupJoinKeyWait-now.Sub(s.hold.since))
 }
 
 func (s *groupRelayAllocateState) ApplyWithSubscriptions(
@@ -120,6 +164,7 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	s.transactionID, s.provisional = relayUpdate.TransactionID, relayUpdate.provisional
 	s.pids = slices.Clone(participantPIDs)
 	s.arrivals = arrivals
+	s.hold = nil
 	s.hasGroup = true
 	return true, nil
 }
@@ -261,7 +306,7 @@ func (r *groupCallRelay) moveTarget(current *relayEndpoint) (*relayEndpoint, err
 var errGroupRelayLost = errors.New("meowcaller: lost the group call's relay")
 
 // allocateGroupRelay sends the allocate for a roster's relay at endpoint through send, if
-// that is news to the relay.
+// that is news to the relay and does not wait for a key (HoldJoin).
 type allocateGroupRelay func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (sent bool, err error)
 
 // refreshGroupRelay brings the media in line with the relay the call's roster names. It

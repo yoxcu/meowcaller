@@ -32,6 +32,11 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   member went out with the roster, before that member was at the relay, and all repeats
   had its transaction ID. That this is why a second member at times got none of our
   media is a guess.
+- An allocate that adds a member waits until the key for that member is installed, at
+  most a second, while the last one goes on. Before, the relay was asked at once to
+  forward our media to them, which for some 0.1 s was under a key they never had.
+  Nothing waits when nobody is added, when the relay moves, and for the first
+  allocate.
 
 ### engine/group-rekey — `implemented`
 

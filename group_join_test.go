@@ -60,3 +60,72 @@ func TestRelayIsAskedAgainWhenAMemberIsHeard(t *testing.T) {
 	gt.receive(gt.b.picture(97, true)...)
 	expect("the second is heard again", 300*time.Millisecond, both)
 }
+
+// An allocate that adds a member waits for the key of the roster that brought them, a second at
+// most, however many join meanwhile; nothing else waits.
+func TestHoldJoin(t *testing.T) {
+	here := &relayEndpoint{relayName: "x", addresses: []relayAddress{{ipv4: relayA, port: 3478}}}
+	moved := &relayEndpoint{relayName: "y", addresses: []relayAddress{{ipv4: relayB, port: 3478}}}
+	type step struct {
+		ms      int
+		at      *relayEndpoint
+		tx, key uint32
+		pids    []uint32
+		wait    int // ms
+	}
+	for name, steps := range map[string][]step{
+		"nobody added":              {{0, here, 6, 5, []uint32{2}, 0}},
+		"somebody left":             {{0, here, 6, 5, nil, 0}},
+		"key first":                 {{0, here, 6, 6, []uint32{2, 3}, 0}},
+		"then the key":              {{0, here, 6, 5, []uint32{2, 3}, 1000}, {150, here, 6, 6, []uint32{2, 3}, 0}},
+		"no key":                    {{0, here, 6, 5, []uint32{2, 3}, 1000}, {400, here, 6, 5, []uint32{2, 3}, 600}, {1000, here, 6, 5, []uint32{2, 3}, 0}},
+		"another joins":             {{0, here, 6, 5, []uint32{2, 3}, 1000}, {100, here, 7, 5, []uint32{2, 3, 4}, 900}, {150, here, 7, 6, []uint32{2, 3, 4}, 850}, {200, here, 7, 7, []uint32{2, 3, 4}, 0}},
+		"a later roster adds none":  {{0, here, 6, 5, []uint32{2, 3}, 1000}, {100, here, 7, 5, []uint32{2, 3}, 900}, {150, here, 7, 6, []uint32{2, 3}, 0}},
+		"another leaves":            {{0, here, 6, 5, []uint32{2, 3}, 1000}, {100, here, 7, 5, []uint32{3}, 900}, {150, here, 7, 7, []uint32{3}, 0}},
+		"the new one leaves":        {{0, here, 6, 5, []uint32{2, 3}, 1000}, {100, here, 7, 5, []uint32{2}, 0}, {900, here, 8, 5, []uint32{2, 3}, 1000}},
+		"the relay moves meanwhile": {{0, here, 6, 5, []uint32{2, 3}, 1000}, {100, moved, 7, 5, []uint32{2, 3}, 0}},
+	} {
+		s := groupRelayAllocateState{hasGroup: true, endpoint: here.addresses[0], pids: []uint32{2}}
+		start := time.Unix(1000, 0)
+		for i, st := range steps {
+			got := s.HoldJoin(st.at, st.tx, st.key, st.pids, start.Add(time.Duration(st.ms)*time.Millisecond))
+			if want := time.Duration(st.wait) * time.Millisecond; got != want {
+				t.Errorf("%s: step %d waits %v, want %v", name, i, got, want)
+			}
+		}
+	}
+	first := groupRelayAllocateState{}
+	if wait := first.HoldJoin(here, 6, 5, []uint32{2}, time.Unix(1000, 0)); wait != 0 {
+		t.Errorf("the first allocate waits %v", wait)
+	}
+}
+
+// In the running call: the members the relay knows are kept while the new one's key is
+// awaited, the key sends the allocate at once, and without a key it goes out after a second.
+func TestJoinReachesTheRelayWithItsKey(t *testing.T) {
+	mt := newMoveTest(t)
+	a := mt.start()
+	var last string
+	mt.allocates(a, &last, 1100*time.Millisecond) // through a repeat of the one there is
+	mt.roster(2, true, "")
+	if got := mt.allocates(a, &last, 400*time.Millisecond); len(got) != 0 {
+		t.Fatalf("allocates %v before the key", got)
+	}
+	if err := mt.eng.installGroupEpoch("CID", 2, iota32(), GroupKeyOurs); err != nil {
+		t.Fatal(err)
+	}
+	if got := mt.allocates(a, &last, 200*time.Millisecond); len(got) != 1 || !slices.Equal(got[0], []uint32{2}) {
+		t.Fatalf("allocates %v with the key, want one for the member", got)
+	}
+	mt.roster(3, false, "")
+	if got := mt.allocates(a, &last, 200*time.Millisecond); len(got) != 1 || len(got[0]) != 0 {
+		t.Fatalf("allocates %v after a leave, want one for nobody", got)
+	}
+	mt.roster(4, true, "")
+	if got := mt.allocates(a, &last, 800*time.Millisecond); len(got) != 0 {
+		t.Fatalf("allocates %v within the wait", got)
+	}
+	if got := mt.allocates(a, &last, 500*time.Millisecond); len(got) != 1 || !slices.Equal(got[0], []uint32{2}) {
+		t.Fatalf("allocates %v without a key, want one for the member", got)
+	}
+}

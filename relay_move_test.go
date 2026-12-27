@@ -486,11 +486,15 @@ func TestGroupCallRelayMovesAgain(t *testing.T) {
 	})
 }
 
-// Who is in the call can change without a new relay allocation: the relay is told at once,
+// Who is in the call can change without a new relay allocation: the relay is told once the
+// key for it is there, at once if that is so already or if somebody left,
 // and the keepalive goes on with the new subscription.
 func TestGroupCallTellsItsRelayWhoJoined(t *testing.T) {
 	mt := newMoveTest(t)
 	a := mt.start()
+	if err := mt.eng.installGroupEpoch("CID", 2, iota32(), GroupKeyOurs); err != nil {
+		t.Fatal(err)
+	}
 	at := time.Now()
 	mt.roster(2, true, "")
 	a.allocateFor(t, "token of "+relayA, 2)

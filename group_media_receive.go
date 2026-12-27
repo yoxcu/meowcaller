@@ -670,6 +670,13 @@ func (r *participantReceiveRegistry) applyGroupRawEpochLocked(transactionID uint
 	return nil
 }
 
+// KeyTransactionID is the roster transaction of the installed key, 0 if there is none.
+func (r *participantReceiveRegistry) KeyTransactionID() uint32 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.installedEpoch.transactionID
+}
+
 // onAudience makes changed run whenever a participant joins or a new key is installed, nil:
 // no more. It is called under the registry's lock.
 func (r *participantReceiveRegistry) onAudience(changed func()) {
