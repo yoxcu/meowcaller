@@ -27,6 +27,12 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   the call and terminates the peer. A group update with a relay wakes the
   refresh at once instead of on the next 1 s keepalive.
 
+- The allocate goes out once more, with a transaction ID of its own, when the first
+  authenticated packet under a new PID arrives. Before, the only one that named a new
+  member went out with the roster, before that member was at the relay, and all repeats
+  had its transaction ID. That this is why a second member at times got none of our
+  media is a guess.
+
 ### engine/group-rekey — `implemented`
 
 - A `group_update` that repeats the committed transaction is no longer dropped

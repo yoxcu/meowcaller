@@ -20,6 +20,7 @@ type groupRelayAllocateState struct {
 	transactionID uint32
 	provisional   bool     // of a relay the offer named (groupCallRelay)
 	pids          []uint32 // whose streams it asks for
+	arrivals      uint64   // the members heard for the first time before it went out
 	hasGroup      bool
 	hbhFECSSRCs   [2]uint32
 }
@@ -59,6 +60,7 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	streamSSRCs [9]uint32,
 	appDataSSRC uint32,
 	participantPIDs []uint32,
+	arrivals uint64,
 	transactionID [12]byte,
 	send func([]byte) error,
 ) (bool, error) {
@@ -73,9 +75,11 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 		return false, fmt.Errorf("meowcaller: active relay endpoint is incomplete")
 	}
 	// A member's PID can come without a new relay allocation; the relay forwards their
-	// streams only once we ask for them.
+	// streams only once we ask for them. It may have been asked before the member was there,
+	// and what it does with a repeated transaction is not known: a fresh one follows once the
+	// member is heard.
 	if s.hasGroup && relayUpdate.TransactionID <= s.transactionID && relayUpdate.provisional == s.provisional &&
-		s.endpoint == endpoint.addresses[0] && slices.Equal(s.pids, participantPIDs) {
+		s.endpoint == endpoint.addresses[0] && slices.Equal(s.pids, participantPIDs) && s.arrivals == arrivals {
 		return false, nil
 	}
 	if len(relayUpdate.Key) == 0 {
@@ -115,6 +119,7 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	s.endpoint = endpoint.addresses[0]
 	s.transactionID, s.provisional = relayUpdate.TransactionID, relayUpdate.provisional
 	s.pids = slices.Clone(participantPIDs)
+	s.arrivals = arrivals
 	s.hasGroup = true
 	return true, nil
 }

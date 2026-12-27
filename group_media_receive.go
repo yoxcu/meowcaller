@@ -74,6 +74,7 @@ type participantAudioReceiver struct {
 	typeChanges  int
 	malformedRED uint32 // audio payloads whose RED layer did not parse
 	videoStanzas atomic.Uint32
+	awaited      atomic.Bool // its PID is new: no packet of its has authenticated since
 }
 
 type installedGroupRawEpoch struct {
@@ -138,6 +139,7 @@ type participantReceiveRegistry struct {
 	names            jidNames
 	carriedUnread    sync.Once
 	audience         func() // onAudience's; nil: none
+	arrival          func() // onArrival's; nil: none
 }
 
 func newParticipantReceiveRegistry(
@@ -243,14 +245,16 @@ func (r *participantReceiveRegistry) newReceiver(userJID, deviceJID types.JID, p
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: create participant SRTCP receiver: %w", err)
 	}
-	return &participantAudioReceiver{
+	receiver := &participantAudioReceiver{
 		userJID: userJID, deviceJID: deviceJID, participantID: participantID,
 		pid: pid, hasPID: hasPID, ssrc: ssrc, streamSSRCs: streamSSRCs,
 		videoSSRC: videoSSRC, appDataSSRC: appDataSSRC,
 		pipe: pipe, videoPipe: videoPipe, appDataPipe: appDataPipe,
 		srtcp: srtcpReceiver, decoder: r.decoderFactory(), arrived: newLateAudioFilter(),
 		log: r.log.With().Str("participant_id", r.names.text(participantID)).Logger(),
-	}, nil
+	}
+	receiver.awaited.Store(hasPID)
+	return receiver, nil
 }
 
 func (r *participantReceiveRegistry) ApplyGroupUpdateTransaction(
@@ -464,6 +468,9 @@ func (r *participantReceiveRegistry) commitGroupUpdateLocked(prepared *preparedP
 	}
 	for _, next := range prepared.metadata {
 		next.receiver.mu.Lock()
+		if !next.receiver.hasPID || next.receiver.pid != next.pid {
+			next.receiver.awaited.Store(true)
+		}
 		next.receiver.userJID = next.userJID
 		next.receiver.deviceJID = next.deviceJID
 		next.receiver.pid = next.pid
@@ -677,6 +684,21 @@ func (r *participantReceiveRegistry) audienceChangedLocked() {
 	}
 }
 
+// onArrival makes arrived run at the first authenticated packet, of any stream, under each PID
+// a roster brings, nil: no more. It is called under the registry's lock.
+func (r *participantReceiveRegistry) onArrival(arrived func()) {
+	r.mu.Lock()
+	r.arrival = arrived
+	r.mu.Unlock()
+}
+
+// heardLocked is told of each authenticated packet of receiver.
+func (r *participantReceiveRegistry) heardLocked(receiver *participantAudioReceiver) {
+	if receiver.awaited.CompareAndSwap(true, false) && r.arrival != nil {
+		r.arrival()
+	}
+}
+
 func (r *participantReceiveRegistry) installGroupRawEpochLocked(rawKey []byte) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/cbe1446dabb5842362b1a4362d4100ec15d8254f/datasheets/group-media-key-epoch.md#L104-L136
 	prepared, err := r.prepareGroupRawEpochLocked(rawKey, r.byDeviceID)
@@ -815,6 +837,7 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bo
 	if !ok {
 		return unprotectedParticipantMedia{}, false
 	}
+	r.heardLocked(receiver)
 	received := rtp.ReceivedPayloadLen(packet, payload)
 	var audio *decodedParticipantAudio
 	if rest, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil && !multiParty {
@@ -918,6 +941,7 @@ func (r *participantReceiveRegistry) auxiliary(packet []byte, read func(receiver
 	if !ok {
 		return
 	}
+	r.heardLocked(receiver)
 	if receiver.auxiliaryROC == nil {
 		receiver.auxiliaryROC = make(map[uint32]*srtp.RecvRocTracker)
 	}
@@ -960,6 +984,7 @@ func (r *participantReceiveRegistry) UnprotectAppData(packet []byte) (unprotecte
 	if !ok {
 		return unprotectedParticipantMedia{}, false
 	}
+	r.heardLocked(receiver)
 	return receiver.unprotectedMedia(authenticatedHeader, payload), true
 }
 
@@ -986,7 +1011,11 @@ func (r *participantReceiveRegistry) UnprotectSRTCP(senderSSRC uint32, packet []
 		r.log.Debug().Uint32("ssrc", senderSSRC).Msg("dropping SRTCP from inactive participant SSRC")
 		return nil, 0, false
 	}
-	return receiver.srtcp.unprotect(senderSSRC, packet)
+	plain, index, ok := receiver.srtcp.unprotect(senderSSRC, packet)
+	if ok {
+		r.heardLocked(receiver)
+	}
+	return plain, index, ok
 }
 
 func (r *participantReceiveRegistry) ActiveParticipantIDs() []string {
@@ -1074,6 +1103,7 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 			Msg("participant audio failed authentication")
 		return decodedParticipantAudio{}, false
 	}
+	r.heardLocked(receiver)
 	receiver.arrived.accept(receiver.ssrc, authenticatedHeader.SequenceNumber)
 	return receiver.decodeAudio(authenticatedHeader, payload), true
 }

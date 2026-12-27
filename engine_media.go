@@ -301,6 +301,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	// A hangup ends the receive loop also on a relay that sends nothing (any more).
 	defer context.AfterFunc(ctx, func() { ch.close(ctx.Err()) })()
 	relayNudge := make(chan struct{}, 1)
+	refreshRelay := func() {
+		select {
+		case relayNudge <- struct{}{}:
+		default: // one is waiting already
+		}
+	}
 	e.mu.Lock()
 	if m := e.calls[callID]; m != nil {
 		m.relayNudge = relayNudge
@@ -689,6 +695,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	defer audienceTimer.Stop()
 	audioReceivers.onAudience(func() { audienceTimer.Reset(audienceSettle) })
 	defer audioReceivers.onAudience(nil)
+	var arrivals atomic.Uint64 // of members the relay was asked for
+	audioReceivers.onArrival(func() {
+		arrivals.Add(1)
+		refreshRelay()
+	})
+	defer audioReceivers.onArrival(nil)
 	allocateGroup := func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (bool, error) {
 		var tx [12]byte
 		if _, err := rand.Read(tx[:]); err != nil {
@@ -700,6 +712,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			streamSsrcs,
 			appDataSelfSsrc,
 			connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID),
+			arrivals.Load(),
 			tx,
 			func(packet []byte) error {
 				_, err := send(packet)
