@@ -113,8 +113,11 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   is asked for a key frame, our microphone and camera state is repeated, as native
   clients do; before, whoever joined heard about neither. A camera that is off is
   state 6; a voice group call repeats only the microphone. Camera-on in a group call
-  has `device_orientation=0`. `StartVideo`, `StopVideo` and `SetVideoEnabled` now take
-  turns with `SetMuted`, so that no repeat overtakes a change.
+  has `device_orientation`, 0 until `SetVideoOrientation` names another. `StartVideo`,
+  `StopVideo`, `SetVideoEnabled` and `SetVideoOrientation` now take turns with
+  `SetMuted`, so that no repeat overtakes a change.
+- `SetVideoOrientation` holds for the rest of the call: every later camera-on names it,
+  also in a 1:1 call. Its stanza is now the one `SetVideoEnabled` sends, with `dec`.
 - Group calls log a camera's header extension once per layout and at the key frame
   after each `<video>` stanza (`video RTP extension`), and the stanzas'
   `transaction-id`: whether packets name the orientation with several members

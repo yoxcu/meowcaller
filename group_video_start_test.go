@@ -123,6 +123,67 @@ func TestOurStateIsRepeatedForWhoJoins(t *testing.T) {
 	heard("a voice group call", "mute 1")
 }
 
+// The orientation we set holds: what announces our camera later names it too, in a group call
+// and in a 1:1 call, also the answer to a peer's upgrade accept.
+func TestOurOrientationHolds(t *testing.T) {
+	for _, group := range []bool{true, false} {
+		eng, call, sent := testEngineWithGroupCall("video")
+		m := eng.calls["CID"]
+		if !group {
+			m.group, m.groupUpdate = false, nil
+		}
+		m.localVideo = true
+		if err := call.SetVideoOrientation(2); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"video 1 orientation 2"}
+		if group {
+			eng.repeatOurState("CID", call)
+			want = append(want, "mute 0", "video 1 orientation 2")
+		} else {
+			eng.onVideoStanza(videoStateNode(signaling.VideoStateUpgradeAccept), types.EmptyJID)
+			want = append(want, "video 1 orientation 2")
+		}
+		if err := call.SetVideoEnabled(true); err != nil {
+			t.Fatal(err)
+		}
+		if err := call.SetVideoOrientation(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := call.SetVideoEnabled(true); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, "video 1 orientation 2", "video 1 orientation 0", "video 1 orientation 0")
+		var said []string
+		for _, n := range *sent {
+			said = append(said, told(n))
+		}
+		if !slices.Equal(said, want) {
+			t.Errorf("group %v: we said %q, want %q", group, said, want)
+		}
+	}
+}
+
+// A new orientation waits for its turn, as every other change of our camera does.
+func TestOurOrientationTakesTurns(t *testing.T) {
+	eng, call, sent := testEngineWithGroupCall("video")
+	eng.calls["CID"].localVideo = true
+	call.stateSendMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- call.SetVideoOrientation(1) }()
+	select {
+	case <-done:
+		t.Error("sent while another state was being sent")
+	case <-time.After(50 * time.Millisecond):
+	}
+	call.stateSendMu.Unlock()
+	if !t.Failed() {
+		if err := <-done; err != nil || len(*sent) != 1 {
+			t.Errorf("error %v, %d stanzas", err, len(*sent))
+		}
+	}
+}
+
 // A repeat that is being sent cannot overtake a change that follows it.
 func TestOurChangeAfterARepeatLandsLast(t *testing.T) {
 	eng, call, _ := testEngineWithGroupCall("video")

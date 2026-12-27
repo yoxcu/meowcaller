@@ -121,6 +121,7 @@ type engineCall struct {
 	localVideo        bool         // this client is sending, or has requested to send, video
 	remoteVideo       bool         // the peer is sending video to this client
 	videoGate         bool         // outbound upgrade is waiting for peer acceptance
+	videoOrientation  *int         // our picture's quarter turns clockwise, nil until SetVideoOrientation
 	peerCameraOff     bool         // the peer's last stanza about its camera said off
 	peerVideoUpgrade  bool         // the peer's inbound upgrade is waiting for local acceptance
 	videoTx           *videoSender // video send pipeline, live while media runs
@@ -524,17 +525,18 @@ func (e *engine) setVideoEnabled(callID string, enabled bool) error {
 }
 
 // sendCameraState tells whoever is in m's call the state of our camera: enabled, disabled or
-// stopped. In a group call an enabled one has the orientation that native clients send.
+// stopped. An enabled one has our orientation if SetVideoOrientation named one, in a group
+// call else 0, as native clients send it.
 func (e *engine) sendCameraState(callID string, m *engineCall, state int) error {
 	params := signaling.VideoStateParams{CallID: callID, WrapperID: e.nextCallNodeID(), State: state}
 	e.mu.Lock()
 	params.To, params.CallCreator = m.from, m.creator
-	multiParty := m.multiParty()
+	multiParty, orientation := m.multiParty(), m.videoOrientation
 	e.mu.Unlock()
 	if state == signaling.VideoStateEnabled {
-		params.Dec = signaling.VideoStateDecH264
+		params.Dec, params.DeviceOrientation = signaling.VideoStateDecH264, orientation
 	}
-	if state == signaling.VideoStateStopped || state == signaling.VideoStateEnabled && multiParty {
+	if state == signaling.VideoStateStopped || state == signaling.VideoStateEnabled && multiParty && orientation == nil {
 		params.DeviceOrientation = new(int)
 	}
 	return e.transmitCallNode(context.Background(), signaling.BuildVideoStateWithParams(params))
@@ -584,13 +586,9 @@ func (e *engine) setVideoOrientation(callID string, orientation int) error {
 		e.mu.Unlock()
 		return errors.New("meowcaller: call has no active video media")
 	}
-	to, creator := m.from, m.creator
+	m.videoOrientation = &orientation
 	e.mu.Unlock()
-	node := signaling.BuildVideoStateWithParams(signaling.VideoStateParams{
-		CallID: callID, To: to, CallCreator: creator, WrapperID: e.nextCallNodeID(),
-		State: signaling.VideoStateEnabled, DeviceOrientation: &orientation,
-	})
-	return e.transmitCallNode(context.Background(), node)
+	return e.sendCameraState(callID, m, signaling.VideoStateEnabled)
 }
 
 // placeCall resolves target to a LID, builds and sends the <offer>, registers the Call,
@@ -1549,7 +1547,7 @@ func (e *engine) onVideoStanza(v *waBinary.Node, from types.JID) {
 	requestKeyframe := false
 	disableSender := false
 	enableSender := false
-	announceEnabled := false
+	announceEnabled, ourOrientation := false, 0
 	switch state {
 	case signaling.VideoStateUpgradeRequest, signaling.VideoStateUpgradeRequestV2:
 		m.peerVideoUpgrade = true
@@ -1571,6 +1569,9 @@ func (e *engine) onVideoStanza(v *waBinary.Node, from types.JID) {
 			m.localVideo = true
 			m.videoGate = false
 			announceEnabled = true
+			if m.videoOrientation != nil {
+				ourOrientation = *m.videoOrientation
+			}
 		}
 	case signaling.VideoStateUpgradeReject, signaling.VideoStateUpgradeCancel:
 		m.peerVideoUpgrade = false
@@ -1588,10 +1589,9 @@ func (e *engine) onVideoStanza(v *waBinary.Node, from types.JID) {
 		receivers.noteVideoStanza(from)
 	}
 	if announceEnabled {
-		orientation := 0
 		node := signaling.BuildVideoStateWithParams(signaling.VideoStateParams{
 			CallID: callID, To: to, CallCreator: creator, WrapperID: e.nextCallNodeID(),
-			State: signaling.VideoStateEnabled, DeviceOrientation: &orientation,
+			State: signaling.VideoStateEnabled, DeviceOrientation: &ourOrientation,
 		})
 		if err := e.transmitCallNode(context.Background(), node); err != nil {
 			e.mu.Lock()

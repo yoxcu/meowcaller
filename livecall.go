@@ -38,7 +38,8 @@ type Call struct {
 	muteAnnounced  bool
 	// stateSendMu orders what this side says about its microphone and camera, so that
 	// neither the initial announcement nor a repeat (repeatOurState) overtakes a later
-	// change on the wire.
+	// change on the wire. Not under it: the camera-on that answers a peer's upgrade accept
+	// (onVideoStanza).
 	stateSendMu               sync.Mutex
 	videoSink                 VideoSink
 	onVideoState              func(VideoState)
@@ -352,8 +353,11 @@ func (c *Call) SetVideoEnabled(enabled bool) error {
 	return c.eng.setVideoEnabled(c.id, enabled)
 }
 
-// SetVideoOrientation announces the local camera rotation as quarter turns clockwise.
+// SetVideoOrientation announces the local camera rotation as quarter turns clockwise. It
+// holds for the rest of the call: later camera-on announcements name it too.
 func (c *Call) SetVideoOrientation(orientation int) error {
+	c.stateSendMu.Lock()
+	defer c.stateSendMu.Unlock()
 	return c.eng.setVideoOrientation(c.id, orientation)
 }
 
