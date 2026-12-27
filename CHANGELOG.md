@@ -75,6 +75,9 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   way round, and `DeriveHbhSrtcpKeys` uses the RTCP labels, both after whatsapp-rust
   and its vectors. Nothing used the old derivation.
 - The line about a member's key frame request names their PID.
+- Group calls log what each member reports about our audio and video (`member's
+  reception of us`), or that they report nothing: 2, 5, 10 and 20 s after a join and
+  then once a minute. `rtp.RtcpReceptionReportOn` reads such a report.
 
 ### engine/video — `implemented`
 

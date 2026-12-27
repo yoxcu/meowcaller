@@ -3,6 +3,7 @@ package meowcaller
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1046,6 +1047,13 @@ func (r *participantReceiveRegistry) ActiveReceiverSnapshot() (uint64, map[*part
 		active[receiver] = struct{}{}
 	}
 	return r.rosterGeneration, active
+}
+
+// ActivePIDs are the PIDs of the connected members' devices.
+func (r *participantReceiveRegistry) ActivePIDs() []uint32 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Collect(maps.Keys(r.byPID))
 }
 
 func (r *participantReceiveRegistry) ActiveAudioSSRCs() []uint32 {

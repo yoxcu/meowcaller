@@ -176,6 +176,7 @@ type MediaPipeline struct {
 	packetsSent  atomic.Uint32
 	octetsSent   atomic.Uint32
 	rtpTimestamp atomic.Uint32
+	lastSequence atomic.Uint32
 	log          zerolog.Logger
 }
 
@@ -297,6 +298,7 @@ func (p *MediaPipeline) ProtectAudio(opusPayload []byte) ([]byte, error) {
 	p.packetsSent.Add(1)
 	p.octetsSent.Add(uint32(len(opusPayload)))
 	p.rtpTimestamp.Store(header.Timestamp)
+	p.lastSequence.Store(uint32(header.SequenceNumber))
 	p.log.Trace().Uint32("ssrc", header.Ssrc).Uint16("seq", header.SequenceNumber).Uint32("roc", roc).
 		Int("opus_bytes", len(opusPayload)).Int("packet_bytes", len(out)).Msg("protected audio frame")
 	return out, nil
@@ -323,6 +325,7 @@ func (p *MediaPipeline) ProtectRTP(header *rtp.RtpHeader, payload []byte) ([]byt
 	p.packetsSent.Add(1)
 	p.octetsSent.Add(uint32(len(payload)))
 	p.rtpTimestamp.Store(header.Timestamp)
+	p.lastSequence.Store(uint32(header.SequenceNumber))
 	return out, nil
 }
 
@@ -332,6 +335,7 @@ func (p *MediaPipeline) SenderStats() rtp.RtcpSenderStats {
 		PacketsSent:  p.packetsSent.Load(),
 		OctetsSent:   p.octetsSent.Load(),
 		RtpTimestamp: p.rtpTimestamp.Load(),
+		LastSequence: uint16(p.lastSequence.Load()),
 	}
 }
 
