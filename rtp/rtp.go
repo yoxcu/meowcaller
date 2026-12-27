@@ -3,6 +3,7 @@ package rtp
 import (
 	"bytes"
 	"encoding/binary"
+	"iter"
 
 	"github.com/purpshell/meowcaller/srtp"
 	"github.com/rs/zerolog"
@@ -127,12 +128,6 @@ type VideoRtpExtension struct {
 	InitialBandwidth  uint16
 	ShortOffset       int16
 	TransportSequence uint16
-}
-
-// DisplayOrientation returns the CVO receiver rotation as clockwise quarter turns.
-func (e *VideoRtpExtension) DisplayOrientation() int {
-	// Source of truth: https://www.etsi.org/deliver/etsi_ts/126100_126199/126114/15.05.00_60/ts_126114v150500p.pdf
-	return int(e.MediaFrameInfo & 0x03)
 }
 
 func (e *VideoRtpExtension) encode() []byte {
@@ -288,21 +283,58 @@ func carriedAudioOffset(packet []byte) int {
 	if !ok || (profile != WhatsappRtpExtensionProfile && profile != oneByteExtensionProfile) {
 		return 0
 	}
-	for i := 0; i < len(ext); {
-		id, length := ext[i]>>4, int(ext[i]&0x0f)+1
-		i++
-		if id == 0 {
-			continue
+	for id, value := range ExtensionElements(ext) {
+		if id == carriedAudioExtension && len(value) == 2 {
+			return int(binary.BigEndian.Uint16(value))
 		}
-		if id == 15 || i+length > len(ext) {
-			return 0
-		}
-		if id == carriedAudioExtension && length == 2 {
-			return int(binary.BigEndian.Uint16(ext[i:]))
-		}
-		i += length
 	}
 	return 0
+}
+
+// ExtensionElements yields the ID and the value of each one-byte-header element (RFC 8285)
+// of a header extension's data, up to a truncated one or ID 15.
+func ExtensionElements(ext []byte) iter.Seq2[uint8, []byte] {
+	return func(yield func(uint8, []byte) bool) {
+		for i := 0; i < len(ext); {
+			id, end := ext[i]>>4, i+2+int(ext[i]&0x0f)
+			i++
+			if id == 0 {
+				continue
+			}
+			if id == 15 || end > len(ext) || !yield(id, ext[i:end]) {
+				return
+			}
+			i = end
+		}
+	}
+}
+
+// frameInfoExtension is the element with VideoRtpExtension.MediaFrameInfo.
+const frameInfoExtension = 3
+
+// FrameOrientation is the display orientation a video packet names, 0 to 3 as in WhatsApp's
+// frame info, or -1. The frame info counts whatever else the extension holds, and at any
+// length; of several the short form comes first, then the one of 3 to 5 bytes. Under RFC
+// 8285's own profile the numbering seems to be another, so nothing is read there.
+func FrameOrientation(packet []byte) int {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/pull/1470
+	profile, ext, ok := RtpExtensionProfileAndData(packet)
+	if !ok || profile != WhatsappRtpExtensionProfile {
+		return -1
+	}
+	orientation, best := -1, 3
+	for id, value := range ExtensionElements(ext) {
+		form := 2
+		if len(value) <= 2 {
+			form = 0
+		} else if len(value) <= 5 {
+			form = 1
+		}
+		if id == frameInfoExtension && form < best {
+			orientation, best = int(value[0]&0x03), form
+		}
+	}
+	return orientation
 }
 
 // ParseWhatsappVideoExtension decodes WhatsApp's one-byte-header video extensions.

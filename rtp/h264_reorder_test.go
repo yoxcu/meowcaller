@@ -138,20 +138,25 @@ func TestH264ReorderingAssemblerNeedsAKeyframeUntilTheIDR(t *testing.T) {
 }
 
 // Each access unit has the orientation of its own packets, not that of the packet which
-// released it; packets that are dropped as late change none.
+// released it nor an earlier picture's; packets that are dropped as late change none.
 func TestH264ReorderingAssemblerKeepsOrientations(t *testing.T) {
 	now := time.Unix(1000, 0)
 	var r H264ReorderingAssembler
 	if got, _ := r.Push(now, 10, 0, true, -1, []byte{0x65, 0x01}); len(got) != 1 || got[0].Orientation != -1 {
 		t.Fatalf("released %v, want one unit of unknown orientation", got)
 	}
-	r.Push(now, 12, 0, true, 1, []byte{0x65, 0x03})
-	got, _ := r.Push(now, 11, 0, true, 0, []byte{0x41, 0x02})
+	r.Push(now, 12, 2, true, 1, []byte{0x65, 0x03})
+	got, _ := r.Push(now, 11, 1, true, 0, []byte{0x41, 0x02})
 	if len(got) != 2 || got[0].Orientation != 0 || got[1].Orientation != 1 {
 		t.Fatalf("released %v, want the orientations 0 and 1", got)
 	}
-	r.Push(now, 11, 0, true, 3, []byte{0x41, 0x02})
-	if got, _ = r.Push(now, 13, 0, true, -1, []byte{0x41, 0x04}); len(got) != 1 || got[0].Orientation != 1 {
-		t.Fatalf("released %v, want one unit that keeps orientation 1", got)
+	r.Push(now, 11, 1, true, 3, []byte{0x41, 0x02})
+	if got, _ = r.Push(now, 13, 3, true, -1, []byte{0x41, 0x04}); len(got) != 1 || got[0].Orientation != -1 {
+		t.Fatalf("released %v, want one unit of unknown orientation", got)
+	}
+	// Named by one of a picture's packets only.
+	r.Push(now, 14, 4, false, 2, []byte{0x7c, 0x81, 0x01})
+	if got, _ = r.Push(now, 15, 4, true, -1, []byte{0x7c, 0x41, 0x02}); len(got) != 1 || got[0].Orientation != 2 {
+		t.Fatalf("released %v, want one unit of orientation 2", got)
 	}
 }

@@ -31,8 +31,7 @@ type H264ReorderingAssembler struct {
 	expected    uint16
 	hasExpected bool
 	held        []videoPacket
-	orientation int // of the packets released so far, once oriented
-	oriented    bool
+	picture     VideoAccessUnit // the timestamp and orientation of the picture being released
 }
 
 // Push consumes one RTP packet received at now; orientation is its display orientation,
@@ -64,8 +63,9 @@ func (r *H264ReorderingAssembler) Push(now time.Time, sequence uint16, timestamp
 }
 
 // VideoAccessUnit is one complete, decodable access unit, the RTP timestamp its packets
-// share, and its display orientation: the last one named up to its end in sequence order,
-// or -1.
+// share, and its display orientation: the last one they name, -1 if they name none. An
+// earlier picture's is not taken over: how long that holds is for whoever also sees the
+// <video> stanzas.
 type VideoAccessUnit struct {
 	RTPTimestamp uint32
 	Orientation  int
@@ -74,14 +74,15 @@ type VideoAccessUnit struct {
 
 func (r *H264ReorderingAssembler) release(units *[]VideoAccessUnit, packet videoPacket) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/2c7c595c763a426706a5e75ca3bcbddfe723f0a8/wacore/src/voip/fec_receive.rs#L171-L229
+	if !r.hasExpected || packet.timestamp != r.picture.RTPTimestamp {
+		r.picture = VideoAccessUnit{RTPTimestamp: packet.timestamp, Orientation: -1}
+	}
 	if packet.orientation >= 0 {
-		r.orientation, r.oriented = packet.orientation, true
+		r.picture.Orientation = packet.orientation
 	}
 	if data, complete, _ := r.assembler.Push(packet.sequence, packet.marker, packet.payload); complete {
-		unit := VideoAccessUnit{RTPTimestamp: packet.timestamp, Orientation: -1, Data: data}
-		if r.oriented {
-			unit.Orientation = r.orientation
-		}
+		unit := r.picture
+		unit.Data = data
 		*units = append(*units, unit)
 	}
 	r.expected = packet.sequence + 1

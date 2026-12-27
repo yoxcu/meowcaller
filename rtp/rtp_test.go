@@ -140,22 +140,36 @@ func TestVideoStreamUsesOneTimestampPerAccessUnit(t *testing.T) {
 	}
 }
 
-func TestVideoRtpExtensionDisplayOrientationUsesCVOReceiverRotation(t *testing.T) {
-	tests := []struct {
-		frameInfo uint8
-		want      int
+// The frame info counts at any length and whatever stands beside it.
+func TestFrameOrientation(t *testing.T) {
+	for _, test := range []struct {
+		name, extension string // from the profile on, "": no extension
+		want            int
 	}{
-		{frameInfo: 0x20, want: 0},
-		{frameInfo: 0x21, want: 1},
-		{frameInfo: 0x22, want: 2},
-		{frameInfo: 0x23, want: 3},
-		{frameInfo: 0x33, want: 3},
-		{frameInfo: 0x0b, want: 3},
-	}
-	for _, test := range tests {
-		extension := VideoRtpExtension{MediaFrameInfo: test.frameInfo}
-		if got := extension.DisplayOrientation(); got != test.want {
-			t.Errorf("frame info %#02x orientation = %d, want %d", test.frameInfo, got, test.want)
+		{"delta frame", "debe0002" + "3020" + "510000610000", 0},
+		{"every value", "debe0002" + "3021" + "510000610000", 1},
+		{"every value", "debe0002" + "3022" + "510000610000", 2},
+		{"every value", "debe0002" + "3033" + "510000610000", 3},
+		{"key frame", "debe0002" + "300b" + "510000610002", 3},
+		{"alone", "debe0001" + "302100" + "00", 1},
+		{"two bytes", "debe0001" + "312100" + "00", 1},
+		{"three bytes", "debe0001" + "32210001", 1},
+		{"six bytes", "debe0002" + "3521aabbccddee" + "00", 1},
+		{"behind the others", "debe0003" + "510000" + "710010" + "610000" + "3023" + "00", 3},
+		{"before a truncated one", "debe0001" + "3021" + "6f00", 1},
+		{"truncated itself", "debe0001" + "0000" + "3f01", -1},
+		{"the short form of two", "debe0002" + "32220001" + "3021" + "0000", 1},
+		{"no frame info", "debe0001" + "610000" + "00", -1},
+		{"RFC 8285's profile", "bede0001" + "3021" + "0000", -1},
+		{"no extension", "", -1},
+	} {
+		first := "90"
+		if test.extension == "" {
+			first = "80"
+		}
+		packet := mustHex(t, first+"6100010003e77e0ba3152b"+test.extension)
+		if got := FrameOrientation(packet); got != test.want {
+			t.Errorf("%s (%s): orientation %d, want %d", test.name, test.extension, got, test.want)
 		}
 	}
 }
@@ -170,7 +184,7 @@ func TestParseCapturedVideoOrientationWithoutTransportSequence(t *testing.T) {
 	if header.VideoExtension == nil {
 		t.Fatal("captured orientation metadata was discarded")
 	}
-	if got := header.VideoExtension.DisplayOrientation(); got != 3 {
+	if got := FrameOrientation(packet); got != 3 {
 		t.Fatalf("captured display orientation = %d, want 3", got)
 	}
 }

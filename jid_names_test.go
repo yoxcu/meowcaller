@@ -453,13 +453,13 @@ func TestJIDLoggedDerivations(t *testing.T) {
 }
 
 // A mute_v2 or video stanza of a group call logs its sender fields, JIDs through the
-// formatter and other attributes by name only; a direct call's logs nothing.
+// formatter and other attributes by name only, but for the transaction ID; a direct call's logs nothing.
 func TestGroupMemberStanzaNamesSender(t *testing.T) {
 	sender := types.NewADJID(jidTestNumber, 0, 1)
 	stanza := func(callID, tag string) *waBinary.Node {
 		return &waBinary.Node{Tag: "call", Attrs: waBinary.Attrs{ // no id: the video ack is not sent
 			"from": types.NewJID(callID, "call"), "participant": sender, "note": jidTestNumber,
-		}, Content: []waBinary.Node{{Tag: tag, Attrs: waBinary.Attrs{"call-id": callID, "call-creator": sender, "mute-state": "1"}}}}
+		}, Content: []waBinary.Node{{Tag: tag, Attrs: waBinary.Attrs{"call-id": callID, "call-creator": sender, "mute-state": "1", "transaction-id": "7"}}}}
 	}
 	group, _, _ := testGroupEngine("GROUP")
 	direct, _ := testEngineWithOutgoingCall()
@@ -469,7 +469,7 @@ func TestGroupMemberStanzaNamesSender(t *testing.T) {
 		group.onCallRaw(stanza("GROUP", kind))
 		masked := jidTestMask(sender)
 		want := `{"level":"info","call_id":"GROUP","kind":"` + kind + `","stanza":"from=` + jidTestMask(types.NewJID("GROUP", "call")) +
-			` note participant=` + masked + `","action":"call-creator=` + masked + ` call-id mute-state","message":"group member mute or video stanza"}`
+			` note participant=` + masked + `","action":"call-creator=` + masked + ` call-id mute-state transaction-id","transaction_id":"7","message":"group member mute or video stanza"}`
 		if got, _, _ := strings.Cut(buf.String(), "\n"); got != want {
 			t.Errorf("%s: %s\nwant %s", kind, got, want)
 		}

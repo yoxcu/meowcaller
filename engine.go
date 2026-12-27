@@ -1426,12 +1426,15 @@ func (e *engine) logGroupMemberStanza(callNode, child *waBinary.Node) {
 	if !group {
 		return
 	}
-	e.c.log.Info().
+	ev := e.c.log.Info().
 		Str("call_id", callID).
 		Str("kind", child.Tag).
 		Str("stanza", e.c.names.attrs(callNode.Attrs)).
-		Str("action", e.c.names.attrs(child.Attrs)).
-		Msg("group member mute or video stanza")
+		Str("action", e.c.names.attrs(child.Attrs))
+	if id := child.AttrGetter().OptionalString("transaction-id"); id != "" {
+		ev.Str("transaction_id", id[:min(len(id), 32)]) // whether two stanzas are one event
+	}
+	ev.Msg("group member mute or video stanza")
 }
 
 // ackVideoStanza sends the typed <ack class="call" type="video"> for an inbound <video>
@@ -1474,7 +1477,7 @@ func (e *engine) onVideoStanza(v *waBinary.Node, from types.JID) {
 		e.mu.Unlock()
 		return
 	}
-	sender := m.videoTx
+	sender, receivers := m.videoTx, m.groupReceivers
 	call := m.call
 	to, creator := m.from, m.creator
 	requestKeyframe := false
@@ -1515,6 +1518,9 @@ func (e *engine) onVideoStanza(v *waBinary.Node, from types.JID) {
 		}
 	}
 	e.mu.Unlock()
+	if receivers != nil { // its lock is taken before e.mu, never under it
+		receivers.noteVideoStanza(from)
+	}
 	if announceEnabled {
 		orientation := 0
 		node := signaling.BuildVideoStateWithParams(signaling.VideoStateParams{

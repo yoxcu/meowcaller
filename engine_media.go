@@ -39,8 +39,9 @@ const (
 
 type videoReceiveState struct {
 	assembler   rtp.H264ReorderingAssembler
-	orientation int // of the last picture delivered, -1: none named
+	orientation int // the last one a delivered picture named, -1: none
 	wait        keyframeWait
+	extensions  extensionLog
 }
 
 // maybeStartMedia launches the media loop for callID once both the callKey and the relay
@@ -1090,7 +1091,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		// Demux H.264 (PT 97) to video and emit Annex-B access units on the marker bit.
 		// Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/call/callmanager_video.go#L86-L126
 		if kind == mediaPayloadVideo {
-			media, vunok := audioReceivers.UnprotectVideo(pkt, e.multiParty(callID))
+			multiParty := e.multiParty(callID)
+			media, vunok := audioReceivers.UnprotectVideo(pkt, multiParty)
 			if !vunok {
 				unreadable(vh)
 				e.c.diag.Emit("video", map[string]any{"event": "unprotect_failed", "ssrc": vh.Ssrc, "seq": vh.SequenceNumber})
@@ -1106,9 +1108,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			arrivalMs := uint64(time.Now().UnixMilli())
 			videoReception.Observe(vh.Ssrc, vh.SequenceNumber, vh.Timestamp, arrivalMs, 90000)
 			videoReception.CountPayload(vh.Ssrc, media.Received, arrivalMs)
-			orientation := -1
-			if vh.VideoExtension != nil {
-				orientation = vh.VideoExtension.DisplayOrientation()
+			if multiParty {
+				videoState.extensions.packet(log, media, pkt, len(activeReceivers))
 			}
 			if videoWirePacket < videoWirePacketLimit {
 				headerLen, _ := rtp.RtpHeaderByteLength(pkt)
@@ -1129,7 +1130,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				vh.SequenceNumber,
 				vh.Timestamp,
 				vh.Marker,
-				orientation,
+				rtp.FrameOrientation(pkt),
 				media.Payload,
 			)
 			asked := takeVideoPLI(call, recoveryNeeded, lastVideoPLI, vh.Ssrc, time.Now())
@@ -1149,7 +1150,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			for _, unit := range units {
 				frame := unit.Data
-				if unit.Orientation != videoState.orientation {
+				if unit.Orientation >= 0 && unit.Orientation != videoState.orientation {
 					videoState.orientation = unit.Orientation
 					if sink, ok := callVideoSink(call).(VideoOrientationSink); ok {
 						sink.SetOrientation(unit.Orientation)

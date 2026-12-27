@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/purpshell/meowcaller/mlow"
 	"github.com/purpshell/meowcaller/rtp"
@@ -72,6 +73,7 @@ type participantAudioReceiver struct {
 	audioType    uint8
 	typeChanges  int
 	malformedRED uint32 // audio payloads whose RED layer did not parse
+	videoStanzas atomic.Uint32
 }
 
 type installedGroupRawEpoch struct {
@@ -827,16 +829,37 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bo
 	return media, true
 }
 
+// streamOwner is whose stream ssrc is: pid is their number in the relay, 0 if it is nobody's
+// we know, and stream its index in rtp.WasmRelayStreamSlotWords, -1 then.
+func (r *participantReceiveRegistry) streamOwner(ssrc uint32) (pid uint32, stream int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.streamOwnerLocked(ssrc)
+}
+
+func (r *participantReceiveRegistry) streamOwnerLocked(ssrc uint32) (pid uint32, stream int) {
+	receiver := r.bySRTCPSSRC[ssrc]
+	if receiver == nil {
+		return 0, -1
+	}
+	return receiver.pid, slices.Index(receiver.streamSSRCs[:], ssrc)
+}
+
+// noteVideoStanza counts a <video> stanza of device, for extensionLog.
+func (r *participantReceiveRegistry) noteVideoStanza(device types.JID) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if receiver := r.byDeviceID[rtp.FormatE2ESrtpParticipantID(device.String())]; receiver != nil {
+		receiver.videoStanzas.Add(1)
+	}
+}
+
 // unreadable says why nothing can be read from the packets of header's stream, and whose it
-// is: pid is their number in the relay, 0 if the stream is nobody's we know, and stream its
-// index in rtp.WasmRelayStreamSlotWords, -1 then.
+// is (streamOwner).
 func (r *participantReceiveRegistry) unreadable(header rtp.RtpHeader) (pid uint32, stream int, why string) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	stream = -1
-	if receiver := r.bySRTCPSSRC[header.Ssrc]; receiver != nil {
-		pid, stream = receiver.pid, slices.Index(receiver.streamSSRCs[:], header.Ssrc)
-	}
+	pid, stream = r.streamOwnerLocked(header.Ssrc)
 	switch {
 	case classifyMediaPayload(header) != mediaPayloadVideo:
 		why = "unknown payload type"

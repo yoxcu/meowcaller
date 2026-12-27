@@ -76,6 +76,15 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 - A peer's display orientation travels with its access unit through the reorder
   buffer (`rtp.VideoAccessUnit.Orientation`), so a picture that waited for a late
   packet keeps its own.
+- A picture's orientation is only what its own packets name, else -1; before, the
+  last one named lasted for the rest of the call, also over a group call's phase
+  in which no packet names any. `rtp.FrameOrientation` replaces
+  `VideoRtpExtension.DisplayOrientation`: it reads the frame info at any length
+  and without the other elements, after whatsapp-rust #1470.
+- Group calls log a camera's header extension once per layout and at the key frame
+  after each `<video>` stanza (`video RTP extension`), and the stanzas'
+  `transaction-id`: whether packets name the orientation with several members
+  connected is open.
 
 ### mlow/encoder — `implemented` (output unchanged)
 

@@ -229,7 +229,8 @@ func TestMemberKeyframeRequestIsRepeated(t *testing.T) {
 }
 
 // The phone is turned, and the last packet of the picture before comes after the whole key
-// frame that shows it: each picture has the orientation it was sent with.
+// frame that shows it: each picture has the orientation it was sent with, and one without
+// has none.
 func TestOrientationOfReorderedPictures(t *testing.T) {
 	gt := newGroupVideoTest(t)
 	turned := func(orientation uint8, idr bool) [][]byte {
@@ -242,7 +243,9 @@ func TestOrientationOfReorderedPictures(t *testing.T) {
 	gt.receive(key...)
 	gt.receive(before[2])
 	gt.receive(turned(1, false)...)
-	for i, want := range []int{0, 0, 1, 1} {
+	gt.a.extension = nil
+	gt.receive(gt.a.picture(97, false)...)
+	for i, want := range []int{0, 0, 1, 1, -1} {
 		select {
 		case f := <-gt.pictures:
 			if f.Orientation != want {
