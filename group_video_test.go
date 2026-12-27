@@ -393,6 +393,19 @@ func TestVideoReportsInDirectCall(t *testing.T) {
 	if kinds := reports(picture); len(kinds) < 2 {
 		t.Errorf("reports %v after the peer's camera came on again", kinds)
 	}
+	camera(signaling.VideoStateUpgradeReject) // of a request of ours: says nothing about its camera
+	if kinds := reports(picture); len(kinds) < 2 {
+		t.Errorf("reports %v after the peer refused our video", kinds)
+	}
+	camera(signaling.VideoStateStopped)
+	camera(signaling.VideoStateUpgradeRequestV2)
+	camera(signaling.VideoStateUpgradeCancel)
+	silent("after the peer took its request back")
+	camera(signaling.VideoStateEnabled)
+	camera(signaling.VideoStateUpgradeCancel)
+	if kinds := reports(picture); len(kinds) < 2 {
+		t.Errorf("reports %v after a cancel while the peer's camera is on", kinds)
+	}
 }
 
 // One member's key frame request reaches our source and stops nothing: the others can

@@ -1505,6 +1505,9 @@ func (e *engine) onVideoStanza(v *waBinary.Node, from types.JID) {
 		}
 	case signaling.VideoStateUpgradeReject, signaling.VideoStateUpgradeCancel:
 		m.peerVideoUpgrade = false
+		if state == signaling.VideoStateUpgradeCancel && !m.remoteVideo {
+			m.peerCameraOff = true // its request came to nothing; a reject is about ours
+		}
 		if m.videoGate {
 			m.localVideo = false
 			m.videoGate = false
