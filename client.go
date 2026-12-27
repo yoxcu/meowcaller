@@ -115,6 +115,18 @@ func (c *Client) GroupCallWithOptions(
 	return c.eng.placeGroupCall(ctx, targets, opts)
 }
 
+// JoinGroupCall goes into the group call callID of creator, which runs already: one this
+// client left, or one whose ring it did not answer. It asks the server how the call stands
+// and then sends one accept; nobody is rung. The call is a video call if the server says
+// so. It returns once the accept is sent; the call's roster, relay and key come after that,
+// and OnEnd reports "server:<code>" if the server refuses the accept.
+//
+// ErrGroupCallOver: nobody is in the call any more. ErrGroupCallUnknown: the server did not
+// say, within a few seconds.
+func (c *Client) JoinGroupCall(ctx context.Context, callID string, creator types.JID) (*Call, error) {
+	return c.eng.joinGroupCall(ctx, callID, creator)
+}
+
 // GroupCallByID places an audio call to every remote member of a WhatsApp group.
 // The groupID may be a bare numeric ID or a canonical @g.us JID.
 func (c *Client) GroupCallByID(ctx context.Context, groupID string) (*Call, error) {

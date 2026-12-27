@@ -42,20 +42,8 @@ func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate) {
 	if peer.IsEmpty() {
 		peer = ev.From
 	}
-	call := &Call{eng: e, id: ev.CallID, peer: peer, phase: CallPhaseRinging, groupInvite: true}
 	isVideo := signaling.OfferHasVideo(ev.Data)
-	e.mu.Lock()
-	m := e.entry(ev.CallID)
-	m.call = call
-	m.selfLID = e.c.wa.Store.GetLID().String()
-	m.peerLID = peer.String()
-	m.creator = peer
-	m.from = types.NewJID(ev.CallID, "call")
-	m.direction = CallDirectionIncoming
-	m.group = true
-	m.localVideo = isVideo
-	m.remoteVideo = isVideo
-	e.mu.Unlock()
+	call, _ := e.enterGroupCall(ev.CallID, peer, isVideo, CallPhaseRinging, "")
 	e.takeGroupRoster(update, "offer")
 
 	preaccept, err := signaling.BuildActiveGroupPreaccept(ev.CallID, peer, e.nextCallNodeID(), isVideo)
@@ -71,6 +59,26 @@ func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate) {
 	if fn := e.c.incomingCallHandler(); fn != nil {
 		fn(call)
 	}
+}
+
+// enterGroupCall registers a group call that we get into with one accept: one whose offer
+// reached us, or one that runs already (joinGroupCall). entryID is engineCall's.
+func (e *engine) enterGroupCall(callID string, creator types.JID, video bool, phase CallPhase, entryID string) (*Call, *engineCall) {
+	call := &Call{eng: e, id: callID, peer: creator, phase: phase, groupInvite: true}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.entry(callID)
+	m.call = call
+	m.entryID = entryID
+	m.selfLID = e.c.wa.Store.GetLID().String()
+	m.peerLID = creator.String()
+	m.creator = creator
+	m.from = types.NewJID(callID, "call")
+	m.direction = CallDirectionIncoming
+	m.group = true
+	m.localVideo = video
+	m.remoteVideo = video
+	return call, m
 }
 
 // onlyInvited reports whether update lists our account as invited: the call runs and we may
@@ -99,15 +107,19 @@ func (e *engine) endGroupInviteRing(callID, reason string) {
 // groupMediaLimit is how long an answered group invite waits for its key and its relay.
 const groupMediaLimit = 20 * time.Second
 
-// answerGroup accepts a group call that rings here: at once, unlike a 1:1 call's accept.
+// answerGroup accepts a group call that rings here or that joinGroupCall goes into: at once,
+// unlike a 1:1 call's accept.
 // An error means that the accept did not go out, and the call is over.
 func (e *engine) answerGroup(c *Call, m *engineCall) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/676ebee3eca513b5348fab36cae5c560cc791238/datasheets/voip-group-invite-accept.md#L26-L45
 	e.mu.Lock()
-	creator, video := m.creator, m.localVideo || m.remoteVideo
+	creator, video, id := m.creator, m.localVideo || m.remoteVideo, m.entryID
 	m.accepted = true
 	e.mu.Unlock()
-	accept, err := signaling.BuildActiveGroupAccept(c.id, creator, e.nextCallNodeID(), video)
+	if id == "" {
+		id = e.nextCallNodeID()
+	}
+	accept, err := signaling.BuildActiveGroupAccept(c.id, creator, id, video)
 	if err == nil {
 		err = e.transmitCallNode(context.Background(), accept)
 	}
@@ -153,11 +165,11 @@ func (e *engine) endWithoutMedia(c *Call, m *engineCall) {
 	}
 }
 
-// tellsGroupExit logs the end of c, a group invite, and reports whether it is told to
+// tellsGroupExit logs the end of c, a groupInvite, and reports whether it is told to
 // WhatsApp: only if ended (this end is the one that ended it) and stanza (its kind is told).
 func (e *engine) tellsGroupExit(c *Call, ended, stanza bool) bool {
 	if ended {
-		e.c.log.Info().Str("call_id", c.id).Bool("stanza", stanza).Msg("left a group call that others started")
+		e.c.log.Info().Str("call_id", c.id).Bool("stanza", stanza).Msg("left a group call that goes on for the others")
 	}
 	return ended && stanza
 }

@@ -180,6 +180,18 @@ func BuildActiveGroupAccept(callID string, callCreator types.JID, requestID stri
 	return accept, nil
 }
 
+// BuildLobbyQuery asks how the group call callID stands, from outside it. The ack is
+// ParseInitialGroupCallAck's: a roster with everyone's state, without a relay.
+func BuildLobbyQuery(callID string, callCreator types.JID, requestID string) (waBinary.Node, error) {
+	// Source of truth: a WhatsApp Web capture, described in WinZapp's meowcaller patch 0004.
+	if callID == "" || callCreator.IsEmpty() || requestID == "" {
+		return waBinary.Node{}, fmt.Errorf("signaling: build lobby query: incomplete identity")
+	}
+	return callWrap(types.NewJID(callID, "call"), &requestID, waBinary.Node{Tag: "lobby", Attrs: waBinary.Attrs{
+		"call-id": callID, "call-creator": callCreator, "query": "1",
+	}}), nil
+}
+
 // BuildInitialGroupOffer builds an ad-hoc or group-bound initial group offer.
 func BuildInitialGroupOffer(params InitialGroupOfferParams) (waBinary.Node, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/7cb6045001dafd2514f53e85cd8c3e419c13adbe/datasheets/voip-initial-group-call.md#L63-L101

@@ -7,6 +7,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### api/group-join — `implemented`
+
+- `Client.JoinGroupCall` goes into a group call that runs already: a `<lobby query="1">`
+  asks the server who is connected, then one `<accept>` as for a call that rings here,
+  without a preaccept. `ErrGroupCallOver` if nobody is connected any more,
+  `ErrGroupCallUnknown` if the server gives no usable answer. The query is from a
+  WhatsApp Web capture that WinZapp describes; not tried live from here.
+
 ### engine/ack — `implemented`
 
 - An error ack for the stanza that gets us into a call ends that call, by the ack's

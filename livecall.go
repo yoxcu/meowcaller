@@ -18,8 +18,9 @@ type Call struct {
 	eng  *engine
 	id   string
 	peer types.JID
-	// groupInvite: others started this group call and its offer reached us. Declining it is
-	// told to WhatsApp, and so is leaving it once we accepted it (engine.terminate).
+	// groupInvite: a group call that we get into with an accept: its offer reached us, or we
+	// join it while it runs. Declining it is told to WhatsApp, and so is leaving it once we
+	// accepted it (engine.terminate).
 	groupInvite bool
 
 	mu             sync.Mutex
