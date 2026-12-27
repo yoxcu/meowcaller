@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -18,6 +19,13 @@ type hbhFields struct {
 	AuthKey     string `json:"authKey"`
 	RtpIcmNonce string `json:"rtpIcmNonce"`
 	CipherOut   string `json:"cipher_out"`
+
+	DownlinkKey30   string `json:"downlinkKey30"`
+	SharedSrtcpKey  string `json:"sharedSrtcpKey30"`
+	SrtcpSessionKey string `json:"srtcpSessionKey"`
+	SrtcpSalt       string `json:"srtcpSessionSalt"`
+	SrtcpAuthKey    string `json:"srtcpAuthKey"`
+	SrtcpPacket     string `json:"srtcpProtectedSrIndex1"`
 }
 
 func loadHbhFields(t *testing.T) hbhFields {
@@ -112,5 +120,46 @@ func TestHbhICMNonceAndCipherMatchKAT(t *testing.T) {
 	}
 	if !bytes.Equal(pt, payload) {
 		t.Errorf("decrypt round-trip = %x, want %x", pt, payload)
+	}
+}
+
+// TestHbhSrtcpKeysMatchKAT checks the RTCP keys in all three directions, and that they open
+// the reference's protected Sender Report.
+func TestHbhSrtcpKeysMatchKAT(t *testing.T) {
+	k := loadKat(t)
+	hbh := mustHex(t, k.Inputs.HbhKey)
+	hf := loadHbhFields(t)
+
+	up, err := deriveHbhSrtcpKeys(pickLog(nil), hbh, "uplink ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := []string{hex.EncodeToString(up.CipherKey[:]), hex.EncodeToString(up.Salt[:]), hex.EncodeToString(up.AuthKey[:])}
+	if want := []string{hf.SrtcpSessionKey, hf.SrtcpSalt, hf.SrtcpAuthKey}; !slices.Equal(got, want) {
+		t.Errorf("uplink RTCP keys %v, want %v", got, want)
+	}
+	packet := mustHex(t, hf.SrtcpPacket)
+	if plain, index, ok := UnprotectSrtcp(&up, k.Inputs.SSRC, packet); !ok || index != 1 || plain[1] != 200 {
+		t.Errorf("the reference packet: %x, index %d, authenticated %t", plain, index, ok)
+	}
+
+	down, err := DeriveHbhSrtcpKeys(hbh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, master := range []string{hf.DownlinkKey30, hf.SharedSrtcpKey} {
+		want, err := deriveSessionKeysFromMasterLabels(mustHex(t, master), 3, 4, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if down[i] != want {
+			t.Errorf("downlink keys %d do not come from %s", i, master)
+		}
+		if _, _, ok := UnprotectSrtcp(&down[i], k.Inputs.SSRC, packet); ok {
+			t.Errorf("downlink keys %d open an uplink packet", i)
+		}
+	}
+	if _, err = DeriveHbhSrtcpKeys(hbh[1:]); err == nil {
+		t.Error("29 bytes were taken for a key")
 	}
 }

@@ -50,6 +50,19 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   nothing is sent: `Answer` or the next relay stanza starts its media again,
   with the RTP and SRTCP numbers going on from the first media loop.
 
+### engine/relay-feedback — `implemented`
+
+- RTCP from the relay itself (SSRC 1) is decrypted with the call's `<hbh_key>`, in
+  both key layouts, instead of being dropped as an inactive participant's. What it
+  holds is logged at most once a second (`relay feedback`): NACKs for our video and
+  other streams, key frame requests, REMB, and a sample of anything else. A key
+  frame request for our video goes to the source like a member's. No packet has been
+  read live yet; a NACK is not answered.
+- `srtp`: the hop-by-hop seed is 14 bytes of salt and then 16 of key, not the other
+  way round, and `DeriveHbhSrtcpKeys` uses the RTCP labels, both after whatsapp-rust
+  and its vectors. Nothing used the old derivation.
+- The line about a member's key frame request names their PID.
+
 ### engine/video — `implemented`
 
 - 1:1 calls: our report on the peer's video states the payload bytes received and

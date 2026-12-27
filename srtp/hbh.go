@@ -18,6 +18,10 @@ const (
 	labelRTPEncryption = 0x00
 	labelRTPAuth       = 0x01
 	labelRTPSalt       = 0x02
+
+	labelRTCPEncryption = 0x03
+	labelRTCPAuth       = 0x04
+	labelRTCPSalt       = 0x05
 )
 
 // SrtpKeyingMaterial is the 16-byte master key + 14-byte master salt split.
@@ -43,16 +47,17 @@ func keyingFromCryptoKey(cryptoKey []byte) SrtpKeyingMaterial {
 }
 
 // deriveHbhSrtpKeyWithLabels runs the two-stage WA-SFU KDF (HKDF-SHA256 with the
-// literal label as info): stage 1 derives the srtcp salt, stage 2 the 30-byte key.
+// literal label as info): stage 1 derives the srtcp salt from the seed's first 14 bytes,
+// stage 2 the 30-byte key from its other 16.
 func deriveHbhSrtpKeyWithLabels(lg zerolog.Logger, hbhKey []byte, saltLabel, keyLabel string) ([]byte, error) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/hbh_srtp.rs#L46-L64
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/main/wacore/src/voip/hbh_srtp.rs (derive_hbh_key_with_labels)
 	if len(hbhKey) != 30 {
 		lg.Debug().Err(errBadHbhKeyLen).Int("hbh_key_bytes", len(hbhKey)).Str("key_label", keyLabel).Msg("hbh key derivation rejected: bad key length")
 		return nil, errBadHbhKeyLen
 	}
 	lg.Debug().Int("hbh_key_bytes", len(hbhKey)).Str("salt_label", saltLabel).Str("key_label", keyLabel).Msg("deriving hbh srtp key")
-	masterKey := hbhKey[0:16]
-	masterSalt := hbhKey[16:30]
+	masterSalt := hbhKey[:14]
+	masterKey := hbhKey[14:]
 	srtcpSalt, err := util.HKDFSHA256(make([]byte, 32), masterSalt, []byte(saltLabel), 32)
 	if err != nil {
 		return nil, err
@@ -70,6 +75,27 @@ func DeriveHbhSrtpKeyUplink(hbhKey []byte, log ...zerolog.Logger) ([]byte, error
 func DeriveHbhSrtpKeyDownlink(hbhKey []byte, log ...zerolog.Logger) ([]byte, error) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/hbh_srtp.rs#L70-L72
 	return deriveHbhSrtpKeyWithLabels(pickLog(log), hbhKey, "downlink hbh srtcp salt", "downlink hbh srtcp key")
+}
+
+// DeriveHbhSrtcpKeys derives the session keys of the RTCP that the relay itself sends us,
+// from hbhKey (30B): for a relay that keys the two directions apart, and for one that has
+// one key for both. Only a packet that authenticates tells which it is.
+func DeriveHbhSrtcpKeys(hbhKey []byte, log ...zerolog.Logger) (keys [2]E2eSrtpKeys, err error) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/main/wacore/src/voip/hbh_srtp.rs (derive_hbh_srtcp_keys_downlink_for_mode)
+	for i, direction := range []string{"downlink ", ""} {
+		if keys[i], err = deriveHbhSrtcpKeys(pickLog(log), hbhKey, direction); err != nil {
+			return keys, err
+		}
+	}
+	return keys, nil
+}
+
+func deriveHbhSrtcpKeys(lg zerolog.Logger, hbhKey []byte, direction string) (E2eSrtpKeys, error) {
+	master, err := deriveHbhSrtpKeyWithLabels(lg, hbhKey, direction+"hbh srtcp salt", direction+"hbh srtcp key")
+	if err != nil {
+		return E2eSrtpKeys{}, err
+	}
+	return deriveSessionKeysFromMasterLabels(master, labelRTCPEncryption, labelRTCPAuth, labelRTCPSalt)
 }
 
 // KeyingFromHbhKeyUplink derives the uplink key and splits it into keying material.

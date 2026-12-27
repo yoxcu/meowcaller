@@ -2,6 +2,7 @@ package rtp
 
 import (
 	"encoding/binary"
+	"iter"
 	"math"
 	"sync"
 
@@ -15,11 +16,17 @@ const (
 	RtcpPtSr         uint8 = 200
 	RtcpPtRr         uint8 = 201
 	RtcpPtSdes       uint8 = 202
+	RtcpPtRtpfb      uint8 = 205
 	RtcpPtPsfb       uint8 = 206
 	RtcpPtWaCompact  uint8 = 208
 	RtcpPtWaCompact2 uint8 = 209
 	RtcpHeaderLen    int   = 8
 	SrtcpTrailerLen  int   = 14
+
+	RtcpFormatNACK uint8 = 1 // of RtcpPtRtpfb
+	RtcpFormatPLI  uint8 = 1 // of RtcpPtPsfb, as the next two
+	RtcpFormatFIR  uint8 = 4
+	RtcpFormatALFB uint8 = 15 // application layer feedback, such as REMB
 
 	ntpUnixOffsetSecs    uint64 = 2208988800
 	WhatsappRtcpCnameLen        = 18
@@ -464,40 +471,49 @@ func appendReceptionReport(out []byte, report *RtcpReceptionReport) []byte {
 	return out
 }
 
+// RtcpPackets yields the packets of a compound RTCP packet, up to a malformed one; each has
+// at least 8 bytes.
+func RtcpPackets(data []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		for len(data) >= 8 && data[0]>>6 == 2 {
+			size := (int(binary.BigEndian.Uint16(data[2:4])) + 1) * 4
+			if size < 8 || size > len(data) || !yield(data[:size]) {
+				return
+			}
+			data = data[size:]
+		}
+	}
+}
+
+// RtcpFeedback is an RTCP packet's payload type with the format of a feedback packet
+// (RTPFB, PSFB), without WhatsApp's profile extension bit, and the stream it is about; 0 for
+// both in any other packet.
+func RtcpFeedback(packet []byte) (payloadType, format uint8, mediaSSRC uint32) {
+	payloadType = packet[1]
+	if (payloadType == RtcpPtRtpfb || payloadType == RtcpPtPsfb) && len(packet) >= 12 {
+		format, mediaSSRC = packet[0]&0x0f, binary.BigEndian.Uint32(packet[8:12])
+	}
+	return payloadType, format, mediaSSRC
+}
+
 // RtcpRequestsKeyframe reports whether a compound RTCP packet contains PLI/FIR
 // feedback for localVideoSsrc.
 func RtcpRequestsKeyframe(data []byte, localVideoSsrc uint32) bool {
-	for offset := 0; offset+4 <= len(data); {
-		if (data[offset]>>6)&0x03 != 2 {
-			return false
+	for packet := range RtcpPackets(data) {
+		payloadType, format, mediaSSRC := RtcpFeedback(packet)
+		if payloadType != RtcpPtPsfb {
+			continue
 		}
-		packetLen := (int(binary.BigEndian.Uint16(data[offset+2:offset+4])) + 1) * 4
-		if packetLen < 8 || offset+packetLen > len(data) {
-			return false
+		if (format == RtcpFormatPLI || format == RtcpFormatFIR) && mediaSSRC == localVideoSsrc {
+			return true
 		}
-		packet := data[offset : offset+packetLen]
-		if packet[1] == RtcpPtPsfb && len(packet) >= 12 {
-			rawFmt := packet[0] & 0x1f
-			fmt := rawFmt
-			if rawFmt&0x10 != 0 {
-				fmt &= 0x0f
-			}
-			mediaSsrc := binary.BigEndian.Uint32(packet[8:12])
-			if fmt == 1 && mediaSsrc == localVideoSsrc {
-				return true
-			}
-			if fmt == 4 {
-				if mediaSsrc == localVideoSsrc {
+		if format == RtcpFormatFIR {
+			for fci := packet[12:]; len(fci) >= 8; fci = fci[8:] {
+				if binary.BigEndian.Uint32(fci[:4]) == localVideoSsrc {
 					return true
 				}
-				for fci := packet[12:]; len(fci) >= 8; fci = fci[8:] {
-					if binary.BigEndian.Uint32(fci[:4]) == localVideoSsrc {
-						return true
-					}
-				}
 			}
 		}
-		offset += packetLen
 	}
 	return false
 }

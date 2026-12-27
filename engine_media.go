@@ -936,6 +936,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				Msg("a stream cannot be read: nothing of it is shown")
 		}
 	}
+	fromRelay := relayFeedback{ours: videoSelfSsrc, log: log}
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -963,6 +964,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			hasRosterGeneration = true
 		}
 		relayRx.Add(1)
+		fromRelay.flush(time.Now())
 		rawPkt := buf[:n]
 		pkt, groupWrapped, groupValid := relay.UnwrapGroupForwardingPacket(rawPkt)
 		if !groupValid {
@@ -983,6 +985,16 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			if !ok {
 				continue
 			}
+			if senderSsrc == relayFeedbackSSRC {
+				var seed []byte
+				if roster, _ := e.groupRelayRoster(callID); roster != nil {
+					seed = roster.Relay.HBHKey
+				}
+				if fromRelay.take(time.Now(), seed, pkt) {
+					vsender.peerRequestedKeyframe()
+				}
+				continue
+			}
 			plain, index, ok := audioReceivers.UnprotectSRTCP(senderSsrc, pkt)
 			if !ok {
 				if rtcpAuthFail++; rtcpAuthFail == 1 {
@@ -1000,7 +1012,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			if keyframe {
 				// Our video goes on until the IDR: the others can still decode it.
 				vsender.peerRequestedKeyframe()
-				log.Debug().Uint32("video_ssrc", videoSelfSsrc).Msg("peer requested a video keyframe")
+				pid, _ := audioReceivers.streamOwner(senderSsrc)
+				log.Debug().Uint32("video_ssrc", videoSelfSsrc).Uint32("ssrc", senderSsrc).Uint32("pid", pid).
+					Msg("peer requested a video keyframe")
 			}
 			if reportSsrc, ntpSeconds, ntpFraction, ok := rtp.ParseSenderReportTiming(plain); ok {
 				nowMs := uint64(time.Now().UnixMilli())

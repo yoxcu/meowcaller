@@ -121,7 +121,7 @@ type groupVideoTest struct {
 func newGroupVideoTest(t *testing.T) *groupVideoTest {
 	gt := &groupVideoTest{moveTest: newMoveTest(t), log: &syncBuffer{},
 		pictures: make(chan ParticipantVideoFrame, 256), keyframe: make(chan bool, 64)}
-	gt.eng.c.log = zerolog.New(gt.log).Level(zerolog.InfoLevel)
+	gt.eng.c.log = zerolog.New(gt.log).Level(zerolog.DebugLevel)
 	gt.eng.calls["CID"].localVideo = true
 	gt.call.OnParticipantVideoFrame(func(f ParticipantVideoFrame) { gt.pictures <- f })
 	gt.call.OnVideoKeyframeRequest(func() { gt.keyframe <- gt.call.VideoWaitsForKeyframe() })
