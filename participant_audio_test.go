@@ -13,7 +13,7 @@ import (
 	"github.com/purpshell/meowcaller/mlow"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/rs/zerolog"
-	"github.com/polymorfa/hypermeow/types"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // participantVoice is one member's sending side: MLow at hz through its own SRTP pipeline.

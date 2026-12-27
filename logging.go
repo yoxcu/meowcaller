@@ -6,8 +6,8 @@ import (
 
 	"github.com/purpshell/meowcaller/diag"
 	"github.com/rs/zerolog"
-	waBinary "github.com/polymorfa/hypermeow/binary"
-	"github.com/polymorfa/hypermeow/types"
+	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // Option configures optional, non-behavioral aspects of the call/media types — the

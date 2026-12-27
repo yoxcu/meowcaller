@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	waBinary "github.com/polymorfa/hypermeow/binary"
-	"github.com/polymorfa/hypermeow/types"
 	"github.com/purpshell/meowcaller/relay"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/signaling"
 	"github.com/purpshell/meowcaller/srtp"
 	"github.com/rs/zerolog"
+	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/types"
 )
 
 var testIDR, testP = []byte{0, 0, 0, 1, 0x65, 1, 2, 3}, []byte{0, 0, 0, 1, 0x41, 1, 2, 3}

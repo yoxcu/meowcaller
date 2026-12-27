@@ -5,7 +5,7 @@ import (
 	"errors"
 	"io"
 
-	"github.com/polymorfa/hypermeow/types"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // Audio in meowcaller is 16 kHz mono float32 PCM carried in 60 ms frames — the rate
