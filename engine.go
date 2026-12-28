@@ -121,6 +121,7 @@ type engineCall struct {
 	localVideo        bool         // this client is sending, or has requested to send, video
 	remoteVideo       bool         // the peer is sending video to this client
 	videoGate         bool         // outbound upgrade is waiting for peer acceptance
+	cameraAnnounced   bool         // a <video> stanza of ours said that our camera is on
 	videoOrientation  *int         // our picture's quarter turns clockwise, nil until SetVideoOrientation
 	peerCameraOff     bool         // the peer's last stanza about its camera said off
 	peerVideoUpgrade  bool         // the peer's inbound upgrade is waiting for local acceptance
@@ -532,6 +533,7 @@ func (e *engine) sendCameraState(callID string, m *engineCall, state int) error 
 	e.mu.Lock()
 	params.To, params.CallCreator = m.from, m.creator
 	multiParty, orientation := m.multiParty(), m.videoOrientation
+	m.cameraAnnounced = m.cameraAnnounced || state == signaling.VideoStateEnabled
 	e.mu.Unlock()
 	if state == signaling.VideoStateEnabled {
 		params.Dec, params.DeviceOrientation = signaling.VideoStateDecH264, orientation
@@ -545,7 +547,9 @@ func (e *engine) sendCameraState(callID string, m *engineCall, state int) error 
 // repeatOurState tells everyone in a group call again whether our microphone is muted and, in
 // a video call, whether our camera is on, as native clients do whenever someone joins or
 // leaves: whoever just came was told nothing by us. A camera that is off is stopped, never
-// disabled, which turns a call into a voice call.
+// disabled, which turns a call into a voice call. A camera that is on only because the call
+// began as a video call is not repeated before it has sent a picture: it may be off, and
+// whoever is told otherwise waits for a picture that does not come.
 func (e *engine) repeatOurState(callID string, call *Call) {
 	call.stateSendMu.Lock()
 	defer call.stateSendMu.Unlock()
@@ -559,6 +563,8 @@ func (e *engine) repeatOurState(callID string, call *Call) {
 	state := signaling.VideoStateStopped
 	if m.localVideo && !m.videoGate {
 		state = signaling.VideoStateEnabled
+		sent := m.senders != nil && m.senders.video.SenderStats().PacketsSent > 0
+		video = video && (m.cameraAnnounced || sent)
 	}
 	e.mu.Unlock()
 	err := e.sendMuteState(callID, call.IsMuted())

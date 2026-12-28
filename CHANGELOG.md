@@ -128,7 +128,8 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 - Group calls: 0.4 s after someone joined or a new key was installed, when the source
   is asked for a key frame, our microphone and camera state is repeated, as native
   clients do; before, whoever joined heard about neither. A camera that is off is
-  state 6; a voice group call repeats only the microphone. Camera-on in a group call
+  state 6; a voice group call repeats only the microphone, and so does a video one while
+  our camera is on only by the call's start and has sent no picture yet. Camera-on in a group call
   has `device_orientation`, 0 until `SetVideoOrientation` names another. `StartVideo`,
   `StopVideo`, `SetVideoEnabled` and `SetVideoOrientation` now take turns with
   `SetMuted`, so that no repeat overtakes a change.

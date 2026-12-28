@@ -96,7 +96,20 @@ func TestOurStateIsRepeatedForWhoJoins(t *testing.T) {
 	}
 	third := mediaTestJID("444", 0)
 	media("video")
-	heard("the first two", "mute 0", "video 1 orientation 0")
+	heard("the first two, before any picture of ours", "mute 0")
+	newKey := func(tx uint32) {
+		t.Helper()
+		key := iota32()
+		key[0] = byte(tx)
+		if err := gt.eng.installGroupEpoch("CID", tx, key, GroupKeyOurs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gt.call.SendVideo(testIDR); err != nil {
+		t.Fatal(err)
+	}
+	newKey(2)
+	heard("a new key, our camera sends", "mute 0", "video 1 orientation 0")
 
 	gt.members(3, gt.member, gt.b.device, third)
 	media("video")
@@ -111,11 +124,7 @@ func TestOurStateIsRepeatedForWhoJoins(t *testing.T) {
 	gt.members(4, gt.member, gt.b.device)
 	media("video")
 	heard("a roster without anybody new")
-	key := iota32()
-	key[0] = 4
-	if err := gt.eng.installGroupEpoch("CID", 4, key, GroupKeyOurs); err != nil {
-		t.Fatal(err)
-	}
+	newKey(4)
 	heard("a new key", "mute 1", "video 6 orientation 0")
 
 	gt.members(5, gt.member, gt.b.device, third)
@@ -187,7 +196,7 @@ func TestOurOrientationTakesTurns(t *testing.T) {
 // A repeat that is being sent cannot overtake a change that follows it.
 func TestOurChangeAfterARepeatLandsLast(t *testing.T) {
 	eng, call, _ := testEngineWithGroupCall("video")
-	eng.calls["CID"].localVideo = true
+	eng.calls["CID"].localVideo, eng.calls["CID"].cameraAnnounced = true, true
 	var said []string // under stateSendMu
 	sending, release := make(chan struct{}), make(chan struct{})
 	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
