@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/purpshell/meowcaller/mlow"
 	"github.com/purpshell/meowcaller/rtp"
@@ -65,8 +66,9 @@ type participantAudioReceiver struct {
 	appDataPipe   *MediaPipeline
 	srtcp         *mediaSrtcpReceiver
 	decoder       participantAudioDecoder
-	// auxiliaryROC is the ROC state of the streams read only for the audio they carry.
+	// auxiliaryROC is the ROC state of the streams without a pipeline of their own.
 	auxiliaryROC map[uint32]*srtp.RecvRocTracker
+	adopted      []uint32         // its streams in participantReceiveRegistry.adopted, oldest first
 	arrived      *lateAudioFilter // of the audio stream, sent alone or carried
 	log          zerolog.Logger
 	// audioType is the payload type of the last audio packet, 0 before the first;
@@ -75,6 +77,7 @@ type participantAudioReceiver struct {
 	typeChanges  int
 	malformedRED uint32 // audio payloads whose RED layer did not parse
 	videoStanzas atomic.Uint32
+	camera       silentCamera
 	awaited      atomic.Bool // its PID is new: no packet of its has authenticated since
 }
 
@@ -131,6 +134,9 @@ type participantReceiveRegistry struct {
 	byVideoSSRC      map[uint32]*participantAudioReceiver
 	byAppDataSSRC    map[uint32]*participantAudioReceiver
 	bySRTCPSSRC      map[uint32]*participantAudioReceiver
+	adoptMu          sync.Mutex                           // the next two; taken with mu held
+	adopted          map[uint32]*participantAudioReceiver // streams whose SSRC says nothing (adopt)
+	strangers        map[uint32]int                       // tries of those nobody's key opens
 	sendPipes        []*MediaPipeline
 	srtcpSenders     []*mediaSrtcpSender
 	pendingEpochs    map[uint32][]byte
@@ -171,6 +177,8 @@ func newParticipantReceiveRegistry(
 		byAppDataSSRC:  make(map[uint32]*participantAudioReceiver),
 		bySRTCPSSRC:    make(map[uint32]*participantAudioReceiver),
 		pendingEpochs:  make(map[uint32][]byte),
+		adopted:        make(map[uint32]*participantAudioReceiver),
+		strangers:      make(map[uint32]int),
 		log:            cfg.log,
 		names:          cfg.names,
 	}
@@ -487,6 +495,7 @@ func (r *participantReceiveRegistry) commitGroupUpdateLocked(prepared *preparedP
 	r.transactionID = prepared.transactionID
 	r.rosterGeneration++
 	r.hasGroupUpdate = true
+	r.retainAdopted()
 	if prepared.epoch != nil {
 		r.installPreparedGroupRawEpochLocked(prepared.epoch)
 		if prepared.replaceInstalledEpoch {
@@ -574,6 +583,7 @@ func (r *participantReceiveRegistry) clear() {
 	r.byVideoSSRC = nil
 	r.byAppDataSSRC = nil
 	r.bySRTCPSSRC = nil
+	r.retainAdopted()
 	r.sendPipes = nil
 	r.srtcpSenders = nil
 }
@@ -680,6 +690,10 @@ func (r *participantReceiveRegistry) onAudience(changed func()) {
 }
 
 func (r *participantReceiveRegistry) audienceChangedLocked() {
+	now := time.Now()
+	for _, receiver := range r.byDeviceID {
+		receiver.camera.restart(now)
+	}
 	if r.audience != nil {
 		r.audience()
 	}
@@ -761,6 +775,9 @@ func (r *participantReceiveRegistry) installPreparedGroupRawEpochLocked(prepared
 		receiver.appDataPipe.installRecvKeysPreservingROC(keys)
 		receiver.srtcp.installKeys(prepared.receiveRTCPKeys[receiver])
 	}
+	r.adoptMu.Lock()
+	clear(r.strangers) // the new key may open them
+	r.adoptMu.Unlock()
 	r.log.Info().
 		Str("call_id", r.callID).
 		Int("remote_participants", len(prepared.receiveKeys)).
@@ -812,11 +829,13 @@ func (r *participantReceiveRegistry) RekeyFallback(peerLID string) error {
 	}
 	r.byPID = make(map[uint32]*participantAudioReceiver)
 	r.fallbackID = participantID
+	r.retainAdopted()
 	r.rosterGeneration++
 	return nil
 }
 
-// UnprotectVideo decrypts a packet of a participant's camera. Audio it carries is split off
+// UnprotectVideo decrypts a packet of a participant's camera, in a call of several on whatever
+// stream it comes. Audio it carries is split off
 // and decoded only if multiParty (engineCall.multiParty): a 1:1 call's payload stays as it
 // always was, whatever its rosters name, and the first such packet is logged.
 func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bool) (unprotectedParticipantMedia, bool) {
@@ -828,13 +847,22 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bo
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	receiver := r.byVideoSSRC[header.Ssrc]
+	first := receiver != nil // the camera's first stream has a pipeline of its own
+	if !first && multiParty {
+		receiver = r.streamReceiver(header.Ssrc, packet)
+	}
 	if receiver == nil {
-		r.log.Debug().Uint32("ssrc", header.Ssrc).Msg("dropping video from inactive participant SSRC")
 		return unprotectedParticipantMedia{}, false
 	}
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
-	authenticatedHeader, payload, ok := receiver.videoPipe.UnprotectAudio(packet)
+	var authenticatedHeader rtp.RtpHeader
+	var payload []byte
+	if first {
+		authenticatedHeader, payload, ok = receiver.videoPipe.UnprotectAudio(packet)
+	} else {
+		authenticatedHeader, payload, ok = receiver.unprotectAuxiliary(header.Ssrc, packet)
+	}
 	if !ok {
 		return unprotectedParticipantMedia{}, false
 	}
@@ -853,8 +881,76 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bo
 	return media, true
 }
 
+const (
+	strangerTries = 5  // packets of an unknown stream that are tried with everybody's key
+	strangersMax  = 64 // unknown streams counted at a time
+	adoptedMax    = 8  // streams adopted per member
+)
+
+// streamReceiver is whose stream ssrc is, nil if nobody's. It may take packet to find out.
+func (r *participantReceiveRegistry) streamReceiver(ssrc uint32, packet []byte) *participantAudioReceiver {
+	if receiver := r.bySRTCPSSRC[ssrc]; receiver != nil {
+		return receiver
+	}
+	r.adoptMu.Lock()
+	defer r.adoptMu.Unlock()
+	if receiver := r.adopted[ssrc]; receiver != nil {
+		return receiver
+	}
+	return r.adopt(ssrc, packet)
+}
+
+// adopt finds the owner of a stream whose SSRC is not derived from anybody's ID, as those of a
+// second camera stream are not (datasheets/group-video-reactions.md): whose key authenticates
+// packet. The stream stays theirs while they are in the call, also under a later key. After
+// strangerTries packets it is left alone until the roster or the key changes. r.mu and
+// r.adoptMu are held.
+func (r *participantReceiveRegistry) adopt(ssrc uint32, packet []byte) *participantAudioReceiver {
+	tries, known := r.strangers[ssrc]
+	if tries >= strangerTries || !known && len(r.strangers) >= strangersMax {
+		return nil
+	}
+	for _, receiver := range r.byPID {
+		receiver.mu.Lock()
+		_, _, ok := receiver.pipe.unprotect(packet, &srtp.RecvRocTracker{})
+		receiver.mu.Unlock()
+		if !ok {
+			continue
+		}
+		delete(r.strangers, ssrc)
+		if len(receiver.adopted) == adoptedMax {
+			delete(r.adopted, receiver.adopted[0])
+			receiver.adopted = receiver.adopted[1:]
+		}
+		receiver.adopted = append(receiver.adopted, ssrc)
+		r.adopted[ssrc] = receiver
+		r.log.Info().Uint32("ssrc", ssrc).Uint32("pid", receiver.pid).Msg("a member sends on another stream")
+		return receiver
+	}
+	r.strangers[ssrc] = tries + 1
+	return nil
+}
+
+// retainAdopted forgets the streams of whoever is gone, and that others were nobody's. r.mu is
+// held for writing.
+func (r *participantReceiveRegistry) retainAdopted() {
+	r.adoptMu.Lock()
+	defer r.adoptMu.Unlock()
+	maps.DeleteFunc(r.adopted, func(_ uint32, receiver *participantAudioReceiver) bool {
+		return r.byDeviceID[receiver.participantID] != receiver
+	})
+	clear(r.strangers)
+}
+
+// adoptedReceiver is the member who sends on ssrc, nil if it is not adopted.
+func (r *participantReceiveRegistry) adoptedReceiver(ssrc uint32) *participantAudioReceiver {
+	r.adoptMu.Lock()
+	defer r.adoptMu.Unlock()
+	return r.adopted[ssrc]
+}
+
 // streamOwner is whose stream ssrc is: pid is their number in the relay, 0 if it is nobody's
-// we know, and stream its index in rtp.WasmRelayStreamSlotWords, -1 then.
+// we know, and stream its index in rtp.WasmRelayStreamSlotWords, -1 if it is none of those.
 func (r *participantReceiveRegistry) streamOwner(ssrc uint32) (pid uint32, stream int) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -864,17 +960,21 @@ func (r *participantReceiveRegistry) streamOwner(ssrc uint32) (pid uint32, strea
 func (r *participantReceiveRegistry) streamOwnerLocked(ssrc uint32) (pid uint32, stream int) {
 	receiver := r.bySRTCPSSRC[ssrc]
 	if receiver == nil {
+		receiver = r.adoptedReceiver(ssrc)
+	}
+	if receiver == nil {
 		return 0, -1
 	}
 	return receiver.pid, slices.Index(receiver.streamSSRCs[:], ssrc)
 }
 
-// noteVideoStanza counts a <video> stanza of device, for extensionLog.
-func (r *participantReceiveRegistry) noteVideoStanza(device types.JID) {
+// noteVideoStanza takes the state in a <video> stanza of device.
+func (r *participantReceiveRegistry) noteVideoStanza(device types.JID, state int) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if receiver := r.byDeviceID[rtp.FormatE2ESrtpParticipantID(device.String())]; receiver != nil {
 		receiver.videoStanzas.Add(1)
+		receiver.camera.stanza(time.Now(), state)
 	}
 }
 
@@ -887,7 +987,7 @@ func (r *participantReceiveRegistry) unreadable(header rtp.RtpHeader) (pid uint3
 	switch {
 	case classifyMediaPayload(header) != mediaPayloadVideo:
 		why = "unknown payload type"
-	case stream < 0:
+	case stream < 0 && pid == 0:
 		why = "unknown stream"
 	case r.byVideoSSRC[header.Ssrc] == nil:
 		why = "not the camera's first stream"
@@ -900,7 +1000,7 @@ func (r *participantReceiveRegistry) unreadable(header rtp.RtpHeader) (pid uint3
 // UnprotectAuxiliary returns the audio carried by a packet of a participant's stream that
 // is read for nothing else, such as video FEC. Not for a 1:1 call, as UnprotectVideo.
 func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) (audio *decodedParticipantAudio) {
-	r.auxiliary(packet, func(receiver *participantAudioReceiver, payload []byte) {
+	r.auxiliary(packet, true, func(receiver *participantAudioReceiver, payload []byte) {
 		if _, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil {
 			audio = receiver.decodeCarried(carried)
 		}
@@ -912,7 +1012,7 @@ func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) (audio *d
 // protects, ssrc; ok is false if it is none we can authenticate. Nothing is repaired.
 func (r *participantReceiveRegistry) VideoRepair(packet []byte) (ssrc uint32, received int, ok bool) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5c6f40166eec139569708e9583bccb90d82011a4/wacore/src/voip/engine.rs#L3838-L3916
-	r.auxiliary(packet, func(_ *participantAudioReceiver, payload []byte) {
+	r.auxiliary(packet, false, func(_ *participantAudioReceiver, payload []byte) {
 		ssrc, ok = rtp.VideoFECStream(payload)
 		received = rtp.ReceivedPayloadLen(packet, payload)
 	})
@@ -920,8 +1020,9 @@ func (r *participantReceiveRegistry) VideoRepair(packet []byte) (ssrc uint32, re
 }
 
 // auxiliary calls read, under the locks, with the decrypted payload of an authenticated packet
-// of a participant's stream other than those with a pipeline of their own.
-func (r *participantReceiveRegistry) auxiliary(packet []byte, read func(receiver *participantAudioReceiver, payload []byte)) {
+// of a participant's stream other than those with a pipeline of their own. any: also of one whose
+// SSRC says nothing.
+func (r *participantReceiveRegistry) auxiliary(packet []byte, any bool, read func(receiver *participantAudioReceiver, payload []byte)) {
 	header, ok := rtp.ParseRtpHeader(packet)
 	if !ok {
 		return
@@ -929,25 +1030,37 @@ func (r *participantReceiveRegistry) auxiliary(packet []byte, read func(receiver
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	receiver := r.bySRTCPSSRC[header.Ssrc]
+	if receiver == nil && any {
+		receiver = r.streamReceiver(header.Ssrc, packet)
+	}
 	if receiver == nil {
 		return
 	}
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
-	roc := receiver.auxiliaryROC[header.Ssrc]
-	if roc == nil {
-		roc = &srtp.RecvRocTracker{}
-	}
-	_, payload, ok := receiver.pipe.unprotect(packet, roc)
+	_, payload, ok := receiver.unprotectAuxiliary(header.Ssrc, packet)
 	if !ok {
 		return
 	}
 	r.heardLocked(receiver)
-	if receiver.auxiliaryROC == nil {
-		receiver.auxiliaryROC = make(map[uint32]*srtp.RecvRocTracker)
-	}
-	receiver.auxiliaryROC[header.Ssrc] = roc
 	read(receiver, payload)
+}
+
+// unprotectAuxiliary decrypts a packet of r's stream ssrc, one without a pipeline of its own.
+// r.mu must be held.
+func (r *participantAudioReceiver) unprotectAuxiliary(ssrc uint32, packet []byte) (rtp.RtpHeader, []byte, bool) {
+	roc := r.auxiliaryROC[ssrc]
+	if roc == nil {
+		roc = &srtp.RecvRocTracker{}
+	}
+	header, payload, ok := r.pipe.unprotect(packet, roc)
+	if ok {
+		if r.auxiliaryROC == nil {
+			r.auxiliaryROC = make(map[uint32]*srtp.RecvRocTracker)
+		}
+		r.auxiliaryROC[ssrc] = roc
+	}
+	return header, payload, ok
 }
 
 // decodeCarried decodes the audio packet carried by an authenticated packet of r's other
@@ -1009,6 +1122,9 @@ func (r *participantReceiveRegistry) UnprotectSRTCP(senderSSRC uint32, packet []
 	defer r.mu.RUnlock()
 	receiver := r.bySRTCPSSRC[senderSSRC]
 	if receiver == nil {
+		receiver = r.adoptedReceiver(senderSSRC)
+	}
+	if receiver == nil {
 		r.log.Debug().Uint32("ssrc", senderSSRC).Msg("dropping SRTCP from inactive participant SSRC")
 		return nil, 0, false
 	}
@@ -1069,6 +1185,11 @@ func (r *participantReceiveRegistry) ActiveVideoSSRCs() []uint32 {
 	for ssrc := range r.byVideoSSRC {
 		ssrcs = append(ssrcs, ssrc)
 	}
+	r.adoptMu.Lock()
+	for ssrc := range r.adopted {
+		ssrcs = append(ssrcs, ssrc)
+	}
+	r.adoptMu.Unlock()
 	slices.Sort(ssrcs)
 	return ssrcs
 }

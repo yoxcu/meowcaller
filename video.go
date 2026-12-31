@@ -66,10 +66,11 @@ type ParticipantVideoFrame struct {
 	Device        types.JID
 	PID           uint32
 	HasPID        bool
-	SSRC          uint32
+	SSRC          uint32 // of the stream it came on, which can change with a key frame
 	Orientation   int
 	// RTPTimestamp is the sender's 90 kHz RTP timestamp of the access unit (all its
-	// packets share it), so a consumer can keep the sender's frame timing.
+	// packets share it), so a consumer can keep the sender's frame timing. It goes on
+	// evenly when the camera changes its stream.
 	RTPTimestamp uint32
 	AccessUnit   []byte
 }

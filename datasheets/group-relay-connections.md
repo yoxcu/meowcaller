@@ -1,4 +1,4 @@
-# Group calls: relay connections
+# Group calls: relay connections and camera streams
 
 What live group calls between this library, a phone and WhatsApp Web showed in December 2026,
 and what the code makes of it. All of them had at most two others in the call. No capture of a
@@ -53,3 +53,34 @@ So the code (`groupUplink`, `relayLink`):
 
 Not tried live: more than two others, a member first heard after 5 s, and the loss of either
 connection.
+
+## A camera can change its stream
+
+Observed: about 5 s after our second connection was up, WhatsApp Web stopped its camera on
+the stream of slot 2 and went on, with payload type 97, on an SSRC that is not derived from its
+participant ID. Turning its camera off and on brought it back to the first stream. This
+happened in two calls of two, and in none since.
+
+Inferred: the new stream is one of the secondary-video streams a native allocate names, whose
+SSRCs are random (`group-video-reactions.md`). That it is authenticated with the member's own
+key, as all their streams are, is assumed; the packets themselves were not kept.
+
+So a stream of unknown SSRC belongs to the member whose key authenticates it, and the member's
+picture goes on from its first key frame. Only tests have run this so far.
+
+## A camera can stop when the members change
+
+Observed, in calls of us, a phone and WhatsApp Web, with Web's camera on:
+
+- After the phone left, or we left and joined again, Web's audio went on and it said that its
+  camera was on, but it sent no video, until its camera was turned off and on or its window got
+  the focus. The stream then went on with the next sequence number.
+- Web lost its own preview as well, in Firefox. With its window in focus the camera went on.
+
+Inferred: it is the browser that does not open the camera again without focus, so presumably
+nothing we send starts it.
+
+A camera that is silent for another reason needs a key frame to be seen again, and our requests
+went out only with a video packet of that member. So the code (`silentCamera`) asks also while
+nothing comes, 5 times at most. Cameras did send again after such requests; that these were the
+cause is not known.

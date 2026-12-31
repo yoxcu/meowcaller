@@ -1592,7 +1592,7 @@ func (e *engine) onVideoStanza(v *waBinary.Node, from types.JID) {
 	}
 	e.mu.Unlock()
 	if receivers != nil { // its lock is taken before e.mu, never under it
-		receivers.noteVideoStanza(from)
+		receivers.noteVideoStanza(from, state)
 	}
 	if announceEnabled {
 		node := signaling.BuildVideoStateWithParams(signaling.VideoStateParams{

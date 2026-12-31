@@ -38,7 +38,7 @@ const (
 )
 
 type videoReceiveState struct {
-	assembler   rtp.H264ReorderingAssembler
+	cameras     cameraStreams
 	orientation int // the last one a delivered picture named, -1: none
 	wait        keyframeWait
 	extensions  extensionLog
@@ -758,6 +758,25 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		groupMixing.Store(shouldStartParticipantMixing(activeParticipantIDs))
 	}
 
+	askSilentCameras := func(now time.Time) {
+		e.mu.Lock()
+		m := e.calls[callID]
+		multiParty := m != nil && m.multiParty()
+		videoCall := multiParty && m.groupUpdate != nil && m.groupUpdate.Media == "video"
+		e.mu.Unlock()
+		if !multiParty {
+			return
+		}
+		for _, r := range audioReceivers.silentCameras(now, videoCall) {
+			packet, err := videoRtcp.pictureLossIndication(r.ssrc)
+			if err == nil {
+				_, err = ch.Send(packet)
+			}
+			log.Info().Err(err).Uint32("pid", r.pid).Uint32("ssrc", r.ssrc).Int("request", r.number).
+				Float64("silent_s", r.silence.Seconds()).Msg("nothing comes of a member's camera, asking for a key frame")
+		}
+	}
+
 	// Keepalive: re-send the Allocate AND a WhatsApp ping (0x0801) ~1 Hz. This matches the
 	// working capture exactly — allocate+ping every second, NO STUN binding-requests at
 	// all; the relay answers allocate-success + pong and bridges the peer's media.
@@ -797,6 +816,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					uplink.roster(ctx, time.Now(), connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID))
 				}
 				allocateSent = sent
+				askSilentCameras(time.Now())
 				activeParticipantIDs := audioReceivers.ActiveParticipantIDs()
 				audioMixer.Retain(activeParticipantIDs)
 				if shouldStartParticipantMixing(activeParticipantIDs) && !groupMixing.Load() {
@@ -990,8 +1010,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				if _, active := activeReceivers[receiver]; active {
 					continue
 				}
-				state.assembler = rtp.H264ReorderingAssembler{}
-				delete(lastVideoPLI, receiver.videoSSRC)
+				for _, stream := range state.cameras.streams {
+					delete(lastVideoPLI, stream.ssrc)
+				}
 				delete(videoReceiveStates, receiver)
 			}
 			for receiver := range appDataReceivers {
@@ -1172,6 +1193,10 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			videoReception.Observe(vh.Ssrc, vh.SequenceNumber, vh.Timestamp, arrivalMs, 90000)
 			videoReception.CountPayload(vh.Ssrc, media.Received, arrivalMs)
 			if multiParty {
+				if requests, silence := media.receiver.camera.packet(time.Now(), vh.Ssrc); requests > 0 {
+					log.Info().Uint32("pid", media.PID).Uint32("ssrc", vh.Ssrc).Int("key_requests", requests).
+						Float64("silent_s", silence.Seconds()).Msg("a silent camera sends again")
+				}
 				videoState.extensions.packet(log, media, pkt, len(activeReceivers))
 			}
 			if videoWirePacket < videoWirePacketLimit {
@@ -1188,14 +1213,15 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				})
 			}
 			videoWirePacket++
-			units, recoveryNeeded := videoState.assembler.Push(
-				time.Now(),
-				vh.SequenceNumber,
-				vh.Timestamp,
-				vh.Marker,
-				rtp.FrameOrientation(pkt),
-				media.Payload,
-			)
+			shown := videoState.cameras.shown
+			units, recoveryNeeded, use := videoState.cameras.push(time.Now(), vh, rtp.FrameOrientation(pkt), media.Payload)
+			if !use {
+				continue
+			}
+			if now := videoState.cameras.shown; shown != nil && now != shown {
+				log.Info().Uint32("pid", media.PID).Uint32("from", shown.ssrc).Uint32("ssrc", now.ssrc).
+					Msg("a camera goes on in another stream")
+			}
 			asked := takeVideoPLI(call, recoveryNeeded, lastVideoPLI, vh.Ssrc, time.Now())
 			if still, requests, report := videoState.wait.after(time.Now(), recoveryNeeded, asked); report {
 				log.Warn().Uint32("ssrc", vh.Ssrc).Uint32("pid", media.PID).Bool("over", !recoveryNeeded).

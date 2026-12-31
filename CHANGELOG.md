@@ -7,6 +7,21 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/group-video — `implemented`
+
+- A member's camera that goes on in another stream, under an SSRC that is not derived from
+  their ID, stays visible. The stream belongs to the member whose key authenticates it. The
+  picture goes on from its first key frame, with even `RTPTimestamp`s; we ask for one if none
+  comes. Before, WhatsApp Web's picture was missing from then on. Not seen live since. Not in
+  1:1 calls.
+
+- A group member whose camera sends nothing, though they did not say it is off, is asked for a
+  key frame after 1, 2, 4, 8 and 16 s, and anew when someone joins or the key changes. Before,
+  a request went out only with a packet of that camera, so one that had stopped got none.
+  Cameras did send again after it live, whether because of it is not known. WhatsApp Web in
+  Firefox can stop its camera until its window has the focus; presumably no request changes that.
+  Not in 1:1 calls.
+
 ### api/group-join — `implemented`
 
 - `Client.JoinGroupCall` goes into a group call that runs already: a `<lobby query="1">`
