@@ -363,6 +363,9 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 	// roster; a second member besides us makes a 1:1 call one, for good.
 	m.peerOnly = (m.peerOnly || !m.group) && members < 2
 	m.group = true
+	if stored.Relay != nil && (current == nil || current.Relay == nil || current.Relay.TransactionID != stored.Relay.TransactionID || current.Relay.provisional != stored.Relay.provisional) {
+		m.relayReports.rosterAt = time.Now()
+	}
 	m.groupUpdate = &stored
 	if !update.CallCreator.IsEmpty() {
 		m.creator = update.CallCreator

@@ -195,6 +195,7 @@ func TestReceiveRegistryTraceNamesNoPeerNumber(t *testing.T) {
 // jidFormattedSites are the log fields and error arguments that name a JID through
 // jidNames, keyed "file function: argument", with their count.
 var jidFormattedSites = map[string]int{
+	"group_relay_election.go noteRelayReport: e.c.names.jid(from)":                    1,
 	"engine.go placeCall: e.c.names.jid(peerLID)":                                     2,
 	"engine.go placeCall: e.c.names.jid(self)":                                        1,
 	"engine.go placeCall: e.c.names.jid(dev)":                                         1,

@@ -12,9 +12,10 @@ import (
 )
 
 var (
-	// ErrGroupCallOver is JoinGroupCall's error when nobody is in the call any more.
+	// ErrGroupCallOver is the error of JoinGroupCall and CheckGroupCall when nobody else is in the
+	// call any more.
 	ErrGroupCallOver = errors.New("meowcaller: the group call is over")
-	// ErrGroupCallUnknown is JoinGroupCall's error when the server gave no usable answer.
+	// ErrGroupCallUnknown is their error when the server gave no usable answer.
 	ErrGroupCallUnknown = errors.New("meowcaller: the server did not say whether the group call still runs")
 )
 

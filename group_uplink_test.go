@@ -56,7 +56,7 @@ func TestGroupUplinkTiming(t *testing.T) {
 			case "heard":
 				u.heard(now, st.pids[0])
 			case "moved":
-				u.moved(now)
+				u.moved(now, false)
 			default:
 				reach, wait := u.update(now, st.pids)
 				if len(reach) != st.reach || st.reach == 0 && wait != time.Duration(st.waitMs)*time.Millisecond {

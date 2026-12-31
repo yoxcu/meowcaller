@@ -140,7 +140,7 @@ type moveTest struct {
 	ended  chan string
 }
 
-const relayA, relayB, relayC = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+const relayA, relayB, relayC, relayD = "192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"
 
 func newMoveTest(t *testing.T) *moveTest {
 	c := &Client{}
@@ -148,7 +148,7 @@ func newMoveTest(t *testing.T) *moveTest {
 	c.eng = eng
 	mt := &moveTest{
 		T: t, eng: eng, self: mediaTestJID("111", 14), member: mediaTestJID("222", 0),
-		dials: map[string]chan dialed{relayA: make(chan dialed, 4), relayB: make(chan dialed, 4), relayC: make(chan dialed, 4)},
+		dials: map[string]chan dialed{relayA: make(chan dialed, 4), relayB: make(chan dialed, 4), relayC: make(chan dialed, 4), relayD: make(chan dialed, 4)},
 		nodes: make(chan waBinary.Node, 64), ended: make(chan string, 2),
 	}
 	c.ownGroupJIDs = func() []types.JID { return []types.JID{mt.self.ToNonAD()} }

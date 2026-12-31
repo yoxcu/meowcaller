@@ -1,8 +1,50 @@
-# Group calls: relay connections and camera streams
+# Group calls: relays, relay connections and camera streams
 
 What live group calls between this library, a phone and WhatsApp Web showed in December 2026,
 and what the code makes of it. All of them had at most two others in the call. No capture of a
 native client's connections exists for this.
+
+## Which relay the call is at
+
+Observed:
+
+- Each roster with a new relay transaction lists three relays. The members send one another
+  their latency to each (`<relaylatency>` with the roster's transaction), 0.25 to 0.6 s after a
+  join, after other changes up to 1.2 s and one relay at a time. `8388607` stands for a relay
+  that is not reached; WhatsApp Web took one back after 2 s.
+- 18 joins into a call with two others connected. At the relay with the lowest sum of their
+  latencies we were in 14, and heard them in 13 at once; in the last nothing came for 2 s, and
+  the relay listed first brought them. In the other 4 we were at another relay and heard nothing.
+- When a member leaves or joins later, who stayed need not move. Of 5 leaves in one call, each
+  followed by a move of ours to a relay with a lower sum or a try of the others, the member who
+  stayed was not heard any more, nor back at the first relay, until the next roster, and at 4 of
+  the 5 next ones only who had just joined was heard. With the media left where it was, who stayed was
+  heard on through 3 leaves and 3 returns.
+
+Inferred: the lowest sum is a good guess at a join, not the rule.
+
+So the code (`relayElector`):
+
+- elects at a join or an answer with two or more others connected, before it connects, after
+  0.7 s at most; with one other, and in a call we place, it starts at the first relay listed and
+  elects while nobody was heard;
+- never leaves a relay that brings something, listed or not;
+- elects when nothing arrived for 2 s after a roster change, and tries the other relays in the
+  order of their sums if the elected one is silent too, each for 2 s. If all are, it ends at the
+  elected one.
+
+Not tried live: staying while another relay is the better one, all relays silent at a join, more
+than two others.
+
+## How a running call is joined
+
+WhatsApp Web sends two allocates on its connection, 59 ms apart, the first without the receiver
+subscriptions (`group-video-reactions.md`). `JoinRunning` does so whenever media starts with two
+or more others connected. All joins heard since relays are elected began this way. Whether the
+order matters is not known: before, joins failed and worked with each of three orders.
+
+For up to 3 s after a join the relay may wrap packets in longer `0x09` envelopes than those in
+the captures. The second byte counts the 16-bit words after the first four bytes.
 
 ## Who gets our media
 
@@ -15,15 +57,17 @@ Observed, in calls of us and two others:
   transaction, leaving them out and naming them again, and asking 2 s after they joined did
   not help, nor did a `<transport>` stanza to their device.
 - A second connection to the same relay, with the same allocate, does help: what we send over
-  it reaches everybody. One made 1 s after the member's first packet was enough. A further one
-  12 s after it, which earlier versions made as well, was never seen to change anything.
+  it reaches everybody. One made 1 s after the member's first packet was enough for as long as
+  it was the last one: in 9 cases of 11 another followed after 11 s at the latest, as an
+  experiment, and in the other 2 the member left or the call ended before. The later one was not
+  seen to change anything.
 - What the others send keeps arriving on our first connection only. The second got nothing but
   the answers to its own allocates and pings.
 - Once the first connection is closed nothing arrives any more at that relay.
 - A member left and came back while two connections were open, and the new allocates went out on
   both. What the others sent arrived for less than a second more, then nothing, before any
-  connection was replaced; what we sent still reached them. Seen once; since the uplink is
-  closed with one other left, members left and came back without that.
+  connection was replaced; what we sent still reached them. Seen once. With the second closed
+  while one other was left, members left and came back without that.
 
 Inferred, not proven:
 
@@ -51,8 +95,8 @@ So the code (`groupUplink`, `relayLink`):
 - sends over the first connection again if the other one dies, and opens a new one;
 - ends the media if the first one dies, as nothing replaces it.
 
-Not tried live: more than two others, a member first heard after 5 s, and the loss of either
-connection.
+Not tried live: a member who stays for longer than 12 s with no further connection made, more
+than two others, a member first heard after 5 s, and the loss of either connection.
 
 ## A camera can change its stream
 

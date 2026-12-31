@@ -473,6 +473,19 @@ func IsWhatsappPong(data []byte, transactionID []byte) bool {
 	return ok && bytes.Equal(tx, transactionID)
 }
 
+// WithoutReceiverSubscriptions is the allocate packet under another transaction and without its
+// receiver subscriptions, as WhatsApp Web sends it ahead of the complete one.
+func WithoutReceiverSubscriptions(packet []byte, transactionID [12]byte, integrityKey []byte) []byte {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/99134bb900df3ee83a69d9a38112e623817597ae/datasheets/group-video-reactions.md#L36-L53
+	var attrs []byte
+	for _, a := range ParseStunAttributes(packet) {
+		if a.AttrType != attrReceiverSubscriptions && a.AttrType != attrMessageIntegrity {
+			attrs = append(attrs, stunAttr(a.AttrType, a.Value)...)
+		}
+	}
+	return EncodeStunRequest(MsgAllocateRequest, transactionID, attrs, integrityKey, false)
+}
+
 // StunAttribute is one parsed STUN TLV.
 type StunAttribute struct {
 	AttrType uint16

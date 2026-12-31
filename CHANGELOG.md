@@ -24,6 +24,26 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ### api/group-join — `implemented`
 
+- Joining or answering a group call with two or more others connected, its relay is elected: the
+  one with the lowest sum of the latencies the members send (`<relaylatency>` for the roster's
+  transaction), not the first one listed. It waits up to 0.7 s for the reports. Live, with two
+  others, all 9 joins were heard, 8 at once and one after 2 s at a second relay; before, 5 of 9
+  (`datasheets/group-relay-connections.md`).
+  - A relay that some reports lack ranks after those that more have. A latency of 0 counts. A
+    relay a member does not reach is not elected, unless they reached it before.
+  - If nothing arrives for 2 s, the other relays are tried in that order, and the elected one
+    again after the last, where the media stays; a warning says so. That all are silent at a
+    join is not seen live.
+  - Not in 1:1 calls.
+- In a running group call the media stays at its relay when somebody joins or leaves, listed or
+  not, as long as something arrives there; after 2 s without a packet the relay is elected.
+  Live, who stayed was heard on through 3 leaves and 3 returns, all at one relay; a move at each
+  change had ended that.
+- Media that starts with two or more others connected begins with the two allocates of WhatsApp
+  Web, 59 ms apart, the first without the receiver subscriptions. All those 9 joins did; that the
+  order matters is not proven.
+- For 10 s after a roster with a new relay transaction the packets of each member are logged
+  every second.
 - `Client.CheckGroupCall` asks whether a group call still runs, with the same query as
   `Client.JoinGroupCall`, without going into it.
 
@@ -67,10 +87,10 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 - With two or more others in the call, who joins last now gets our media: it goes out over
   a new connection to the relay, opened 1 s after their first packet, or 5 s after the roster
   without one, while the first one goes on receiving. Before, they did not see or hear us. Live,
-  with two others, they do right away (`datasheets/group-relay-connections.md`).
+  with two others, they do right away; that it lasts beyond 12 s is not proven live
+  (`datasheets/group-relay-connections.md`).
 - That new connection is closed again when one other is left, and new allocates go out on the
-  first one only. A member who left and came back while both were open cost us all we receive,
-  once, live; that this was the cause is inferred. Since then members came back without that.
+  first one only: both at once may end all we receive.
 - Group media in relay envelopes of any length is read. Only three lengths were known, and all
   others were dropped: live, after joining a running call, everything for 3 s.
 - The relay is asked for a member as soon as the roster has them. It used to wait for the

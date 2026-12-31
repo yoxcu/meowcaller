@@ -497,12 +497,13 @@ func TestKeyframeForWhoJoins(t *testing.T) {
 func TestUnreadableCameraIsLogged(t *testing.T) {
 	gt := newGroupVideoTest(t)
 	stranger := newTestCamera(t, gt.self, mediaTestJID("999", 0), rtp.VideoSlotWord)
-	broken := *gt.b
+	second := newTestCamera(t, gt.self, gt.b.device, 7)
+	broken, brokenSecond := *gt.b, *second
 	for range 2 * streamFaultPackets / 3 {
 		gt.receive(gt.a.picture(98, true)...)
 		gt.receive(gt.a.picture(rtp.RtpPayloadTypeVideoFEC, true)...)
 		gt.receive(stranger.picture(97, true)...)
-		for _, packet := range broken.picture(97, true) {
+		for _, packet := range append(broken.picture(97, true), brokenSecond.picture(97, true)...) {
 			packet[len(packet)-1] ^= 1
 			gt.receive(packet)
 		}
@@ -512,14 +513,25 @@ func TestUnreadableCameraIsLogged(t *testing.T) {
 	for _, parts := range [][]string{
 		{`"payload_type":98`, "unknown payload type", `"pid":2`},
 		{"authentication failed", `"pid":3`, `"stream":3`},
+		{"authentication failed", `"pid":3`, `"stream":6`},
 		{"unknown stream", `"pid":0`},
 	} {
 		if n := gt.log.count(append(parts, said)...); n != 1 {
 			t.Errorf("%d lines with %q, want 1", n, parts)
 		}
 	}
-	if n := gt.log.count(said); n != 3 {
-		t.Errorf("%d lines in all, want 3", n)
+	if n := gt.log.count(said); n != 4 {
+		t.Errorf("%d lines in all, want 4", n)
+	}
+	gt.eng.mu.Lock()
+	gt.eng.calls["CID"].peerOnly = true
+	gt.eng.mu.Unlock()
+	for range streamFaultPackets { // only a 1:1 call does not read a sound one
+		gt.receive(second.picture(97, true)...)
+	}
+	gt.sent(100 * time.Millisecond)
+	if n := gt.log.count(said, "not the camera's first stream", `"pid":3`, `"stream":6`); n != 1 {
+		t.Errorf("%d lines about a second stream in a 1:1 call, want 1", n)
 	}
 }
 

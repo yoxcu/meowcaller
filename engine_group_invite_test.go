@@ -31,7 +31,7 @@ import (
 
 type inviteTest struct {
 	*moveTest
-	logs   *bytes.Buffer
+	logs   *testLog
 	offers []*Call         // what OnIncomingCall got
 	sent   []waBinary.Node // our stanzas, in order
 	refuse string          // sending a stanza of this kind fails
@@ -45,11 +45,11 @@ type inviteTest struct {
 func inviteCall(t *testing.T, fn func(it *inviteTest)) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
-		it := &inviteTest{moveTest: newMoveTest(t), logs: &bytes.Buffer{}, keys: map[types.JID][]byte{},
+		it := &inviteTest{moveTest: newMoveTest(t), logs: &testLog{}, keys: map[types.JID][]byte{},
 			broken: map[types.JID]bool{}, hangs: map[types.JID]bool{}, slow: map[types.JID]bool{}}
 		eng := it.eng
 		delete(eng.calls, "CID")
-		eng.c.log = zerolog.New(zerolog.SyncWriter(it.logs)).Level(zerolog.DebugLevel)
+		eng.c.log = zerolog.New(it.logs).Level(zerolog.DebugLevel)
 		eng.c.wa = &whatsmeow.Client{Store: &store.Device{LID: it.self, Account: &waAdv.ADVSignedDeviceIdentity{Details: []byte("identity")}}}
 		eng.c.ownGroupJIDs = func() []types.JID { return []types.JID{it.self} }
 		eng.sendCallNode = func(ctx context.Context, node waBinary.Node) error {
@@ -1053,4 +1053,22 @@ func TestGroupInviteAcceptMedia(t *testing.T) {
 			}
 		})
 	}
+}
+
+// testLog is a log that can be read while the call goes on writing it.
+type testLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *testLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *testLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }

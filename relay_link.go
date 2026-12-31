@@ -158,6 +158,14 @@ func (l *relayLink) Reply(packet []byte) (int, error) {
 	return len(packet), nil // its loss is not the link's
 }
 
+// fromFirst says that the packet Recv returned last came over the first channel, and that this
+// was not replaced since. It is for Recv's caller.
+func (l *relayLink) fromFirst() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.from == l.ch
+}
+
 // afterFailure says what becomes of a packet that ch did not take, now being the channel for
 // it: it goes there, or it is dropped as a move is under way, or, neither, the error counts.
 func (l *relayLink) afterFailure(ch, now relayChannel) (again, dropped bool) {

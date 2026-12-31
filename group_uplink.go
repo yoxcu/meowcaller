@@ -14,7 +14,8 @@ var (
 	// groupUplinkSettle is how long after a member's first packet we connect anew. The
 	// connection has to be younger than theirs, and its first allocate later than theirs, both
 	// of which that packet proves; the rest is for the key of their roster, which comes some
-	// 0.1 s after it, and to take in who joins at the same time. That this is enough is seen live.
+	// 0.1 s after it, and to take in who joins at the same time. That such a connection is
+	// enough by itself is seen live for its first 11 s only.
 	groupUplinkSettle = time.Second
 	// groupUplinkWait is how long we wait for that packet, and between attempts to connect.
 	groupUplinkWait = 5 * time.Second
@@ -207,13 +208,17 @@ func (u *groupUplink) lost() {
 }
 
 // moved says that we are at another relay, over one connection. All others move as well, and who
-// is there before us is not known: they count as joined now.
-func (u *groupUplink) moved(now time.Time) {
+// is there before us is not known: they count as joined now. With after, they were all there
+// before us, as when we join.
+func (u *groupUplink) moved(now time.Time, after bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.changes++
 	for _, m := range u.members {
 		*m = uplinkMember{joined: now}
+		if after {
+			m.reach = reachFirst
+		}
 	}
 }
 

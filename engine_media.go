@@ -182,10 +182,11 @@ func (e *engine) dialRelay(ctx context.Context, ep *relayEndpoint) (relayChannel
 }
 
 // connectAndAllocate opens the relay DataChannel and sends the STUN allocate, returning
-// the channel as a link and the allocate bytes (re-sent by the keepalive).
+// the channel as a link and the allocate bytes (re-sent by the keepalive). If joinRunning sends
+// the first allocates instead, those are nil.
 //
 // NOT VALIDATED: live-relay only.
-func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, callersRelay bool) (*relayLink, []byte, error) {
+func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, callersRelay bool, joinRunning func(relayChannel, *relayEndpoint) (sent bool, err error)) (*relayLink, []byte, error) {
 	log := e.c.log
 	ep := getMediaRelayEndpoint(rd, callersRelay)
 	if ep == nil || len(ep.addresses) == 0 {
@@ -209,6 +210,12 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 		"relay_key_bytes": len(rd.relayKeyASCII),
 		"token_bytes":     len(rd.relayTokens[ep.tokenID]),
 	})
+	if sent, err := joinRunning(ch, ep); err != nil {
+		ch.Close()
+		return nil, nil, fmt.Errorf("group allocate send: %w", err)
+	} else if sent {
+		return newRelayLink(ch, ep), nil, nil
+	}
 	endpointXor, ok := stun.EncodeXorRelayEndpoint(ep.addresses[0].ipv4, ep.addresses[0].port, log)
 	if !ok {
 		ch.Close()
@@ -285,7 +292,43 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	ch, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, callersRelay)
+	allocateState := newGroupRelayAllocateStateWithHBHFEC([2]uint32{hbhFECTXSSRC, hbhFECRXSSRC})
+	relayNudge := make(chan struct{}, 1)
+	refreshRelay := func() {
+		select {
+		case relayNudge <- struct{}{}:
+		default: // one is waiting already
+		}
+	}
+	elector := &relayElector{
+		e: e, callID: callID, selfID: selfParticipantID, nudge: refreshRelay,
+		log: log.With().Str("call_id", callID).Logger(),
+	}
+	e.mu.Lock()
+	if m := e.calls[callID]; m != nil {
+		m.relayNudge = relayNudge
+	}
+	e.mu.Unlock()
+	if elected := elector.beforeStart(ctx, relayNudge); elected != nil {
+		rd = elected
+	}
+	if ctx.Err() != nil { // hung up meanwhile
+		return ctx.Err()
+	}
+	joinRunning := func(ch relayChannel, ep *relayEndpoint) (bool, error) {
+		roster, follow := e.groupRelayRoster(callID)
+		if !follow {
+			return false, nil
+		}
+		pids := connectedRemoteParticipantPIDs(*roster, selfParticipantID)
+		if len(pids) < 2 {
+			return false, nil
+		}
+		log.Info().Str("call_id", callID).Uints32("pids", pids).Uint32("transaction_id", roster.Relay.TransactionID).
+			Msg("joining a running group call at its relay")
+		return true, allocateState.JoinRunning(ctx, ch, ep, roster.Relay, streamSsrcs, appDataSelfSsrc, pids)
+	}
+	ch, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, callersRelay, joinRunning)
 	for err != nil {
 		// As in refreshGroupRelay: the roster may name another relay meanwhile, above all
 		// after an offer's, which is only a stopgap.
@@ -295,28 +338,16 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		}
 		log.Warn().Err(err).Str("call_id", callID).Msg("the group call's relay moved while we could not reach it, trying the new one")
 		rd, callersRelay = next, false
-		ch, allocate, err = e.connectAndAllocate(ctx, rd, streamSsrcs, callersRelay)
+		ch, allocate, err = e.connectAndAllocate(ctx, rd, streamSsrcs, callersRelay, joinRunning)
 	}
 	defer ch.close(nil)
 	// A hangup ends the receive loop also on a relay that sends nothing (any more).
 	defer context.AfterFunc(ctx, func() { ch.close(ctx.Err()) })()
-	relayNudge := make(chan struct{}, 1)
-	refreshRelay := func() {
-		select {
-		case relayNudge <- struct{}{}:
-		default: // one is waiting already
-		}
+	defer ch.endMove() // one that an election left open
+	elector.started(ch.Endpoint().relayName)
+	if allocate != nil {
+		allocateState.Started(allocate, rd.relayKeyASCII)
 	}
-	e.mu.Lock()
-	if m := e.calls[callID]; m != nil {
-		m.relayNudge = relayNudge
-	}
-	e.mu.Unlock()
-	allocateState := newGroupRelayAllocateStateWithHBHFEC(
-		allocate,
-		rd.relayKeyASCII,
-		[2]uint32{hbhFECTXSSRC, hbhFECRXSSRC},
-	)
 
 	_ = e.sendConsentPing(ch.Send)
 
@@ -675,7 +706,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		vsender.ch = nil
 		vsender.mu.Unlock()
 		e.mu.Lock()
-		if m := e.calls[callID]; m != nil {
+		if m := e.calls[callID]; m != nil && m.videoTx == vsender { // not the next join's
 			m.videoTx = nil
 			m.appDataTx = nil
 		}
@@ -745,10 +776,10 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			return fmt.Errorf("meowcaller: group media started without an authoritative relay snapshot")
 		}
 		// The relay can have moved while we were still dialling the first one.
-		if _, _, err = e.refreshGroupRelay(ctx, callID, ch, allocateGroup); err != nil {
+		if _, _, err = e.refreshGroupRelay(ctx, callID, ch, elector, allocateGroup); err != nil {
 			return fmt.Errorf("send initial group relay allocation: %w", err)
 		}
-		if roster, follow := e.groupRelayRoster(callID); follow {
+		if roster, follow := e.groupRelayRoster(callID); follow && !elector.leaving {
 			uplink.roster(ctx, time.Now(), connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID))
 		}
 		audioReception.Retain(audioReceivers.ActiveAudioSSRCs())
@@ -786,12 +817,20 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
 		var tickCount uint64
+		arriving := memberPackets{log: log}
 		for {
+			ticked := false
+			var due <-chan time.Time // of the election
+			if !elector.due.IsZero() {
+				due = time.After(time.Until(elector.due))
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+				ticked = true
 			case <-relayNudge:
+			case <-due:
 			}
 			var tx [12]byte
 			_, _ = rand.Read(tx[:])
@@ -804,16 +843,27 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			e.mu.Unlock()
 			if groupMode.Load() {
-				sent, moved, err := e.refreshGroupRelay(ctx, callID, ch, allocateGroup)
+				sent, moved, err := e.refreshGroupRelay(ctx, callID, ch, elector, allocateGroup)
 				if err != nil {
 					log.Warn().Err(err).Str("call_id", callID).Msg("failed to refresh group relay allocation")
 				}
 				if moved {
 					vsender.relayReconnected() // what was in flight to the old relay is lost
-					uplink.moved(time.Now())
+					// To a relay that was not elected we come after everybody else. To one that was,
+					// all come at about the same time, and who is heard first is there.
+					uplink.moved(time.Now(), elector.trying)
+					if !elector.trying {
+						audioReceivers.awaitAll()
+					}
 				}
 				if roster, follow := e.groupRelayRoster(callID); follow {
-					uplink.roster(ctx, time.Now(), connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID))
+					pids := connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID)
+					if !elector.leaving || len(pids) < 2 { // else no relay to connect to; one other needs no uplink
+						uplink.roster(ctx, time.Now(), pids)
+					}
+					if ticked {
+						arriving.tick(time.Now(), roster.Relay.TransactionID, ch.Endpoint().relayName, audioReceivers.packetCounts())
+					}
 				}
 				allocateSent = sent
 				askSilentCameras(time.Now())
@@ -985,7 +1035,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	// camera would otherwise be missing without a word.
 	faults := streamFaults{}
 	unreadable := func(h rtp.RtpHeader) {
-		pid, stream, why := audioReceivers.unreadable(h)
+		pid, stream, why := audioReceivers.unreadable(h, e.multiParty(callID))
 		if packets, report := faults.add(time.Now(), streamFault{h.Ssrc, h.PayloadType, why}); report {
 			log.Warn().Uint32("ssrc", h.Ssrc).Uint8("payload_type", h.PayloadType).Str("why", why).
 				Uint32("pid", pid).Int("stream", stream).Int("packets", packets).
@@ -996,6 +1046,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	fromMembers := memberReception{log: log, ours: []ownStream{
 		{"audio", ssrc, txPipe}, {"video", videoSelfSsrc, txVideoPipe},
 	}}
+	overTheRelay := func() { // something of a member
+		if ch.fromFirst() {
+			elector.packet(ch.Endpoint().relayName)
+		}
+	}
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1067,6 +1122,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				})
 				continue
 			}
+			overTheRelay()
 			if rtcpIn++; rtcpIn == 1 {
 				log.Info().Uint32("ssrc", senderSsrc).Uint32("index", index).Msg("first authenticated peer SRTCP received")
 			}
@@ -1092,6 +1148,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		case relay.RelayPacketStun:
 			if answer, pids, news := allocateState.Answered(pkt); news {
 				if answer.messageType == stun.MsgAllocateSuccess {
+					elector.accepted()
 					log.Info().Int("pids", pids).Msg("the relay accepted our allocate")
 				} else {
 					log.Warn().Uint16("code", answer.code).Int("pids", pids).Msg("the relay refused our allocate")
@@ -1116,6 +1173,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		case relay.RelayPacketOther:
 			continue
 		}
+		overTheRelay()
 		if rtpSeen++; rtpSeen == 1 {
 			log.Info().Int("bytes", n).Msg("first RTP-classified packet from relay, relay is bridging the peer's media")
 		}

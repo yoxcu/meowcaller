@@ -45,7 +45,8 @@ func TestGroupRelayAllocateStateCarriesParticipantSubscriptions(t *testing.T) {
 	key := bytes.Repeat([]byte{0x24}, 16)
 	token := bytes.Repeat([]byte{0x42}, 174)
 	hbhFEC := [2]uint32{0x11223344, 0x55667788}
-	state := newGroupRelayAllocateStateWithHBHFEC(initial, key, hbhFEC)
+	state := newGroupRelayAllocateStateWithHBHFEC(hbhFEC)
+	state.Started(initial, key)
 	endpoint := &relayEndpoint{
 		relayName: "zrh1c01",
 		addresses: []relayAddress{{ipv4: "157.240.17.62", port: 3478}},
@@ -87,7 +88,8 @@ func TestGroupRelayAllocateStateCarriesParticipantSubscriptions(t *testing.T) {
 func TestGroupRelayAllocateSendFailureDoesNotCommitRotation(t *testing.T) {
 	initial := []byte{0x00, 0x01, 0x02}
 	initialKey := bytes.Repeat([]byte{0x12}, 16)
-	state := newGroupRelayAllocateStateWithHBHFEC(initial, initialKey, [2]uint32{})
+	state := newGroupRelayAllocateStateWithHBHFEC([2]uint32{})
+	state.Started(initial, initialKey)
 	endpoint := &relayEndpoint{
 		relayName: "zrh1c01",
 		addresses: []relayAddress{{ipv4: "157.240.17.62", port: 3478}},
@@ -184,7 +186,7 @@ func TestGroupRelayMigrationTargetFollowsAMovedRelay(t *testing.T) {
 			RelayName: "fra1c01", AuthTokenID: 1, IPv4: "157.240.17.62", Port: 3478,
 		}},
 	}
-	if target, err := same.moveTarget(current); err != nil || target != nil {
+	if target, err := same.moveTarget(current, ""); err != nil || target != nil {
 		t.Fatalf("unchanged relay gave target %+v, err %v", target, err)
 	}
 	moved := &groupCallRelay{
@@ -193,7 +195,7 @@ func TestGroupRelayMigrationTargetFollowsAMovedRelay(t *testing.T) {
 			RelayName: "ams2c03", AuthTokenID: 1, IPv4: "31.13.64.9", Port: 3480,
 		}},
 	}
-	target, err := moved.moveTarget(current)
+	target, err := moved.moveTarget(current, "")
 	if err != nil || target == nil || target.relayName != "ams2c03" ||
 		target.addresses[0].ipv4 != "31.13.64.9" || target.addresses[0].port != 3480 {
 		t.Fatalf("moved relay gave target %+v, err %v", target, err)

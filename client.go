@@ -128,7 +128,8 @@ func (c *Client) JoinGroupCall(ctx context.Context, callID string, creator types
 }
 
 // CheckGroupCall asks the server whether the group call callID of creator still runs, without
-// going into it: nil if someone other than this account is connected, else JoinGroupCall's errors.
+// going into it: nil if someone other than this account is connected, else ErrGroupCallOver,
+// ErrGroupCallUnknown or why it could not ask.
 func (c *Client) CheckGroupCall(ctx context.Context, callID string, creator types.JID) error {
 	_, err := c.eng.queryLobby(ctx, callID, creator)
 	return err

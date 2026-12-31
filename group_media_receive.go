@@ -78,7 +78,8 @@ type participantAudioReceiver struct {
 	malformedRED uint32 // audio payloads whose RED layer did not parse
 	videoStanzas atomic.Uint32
 	camera       silentCamera
-	awaited      atomic.Bool // its PID is new: no packet of its has authenticated since
+	awaited      atomic.Bool   // its PID is new: no packet of its has authenticated since
+	packets      atomic.Uint64 // authenticated
 }
 
 type installedGroupRawEpoch struct {
@@ -707,8 +708,31 @@ func (r *participantReceiveRegistry) onArrival(arrived func(pid uint32)) {
 	r.mu.Unlock()
 }
 
+// awaitAll has onArrival's function run again at the next packet of everybody.
+func (r *participantReceiveRegistry) awaitAll() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, receiver := range r.byDeviceID {
+		receiver.awaited.Store(receiver.hasPID)
+	}
+}
+
+// packetCounts are the authenticated packets of each member so far, by PID.
+func (r *participantReceiveRegistry) packetCounts() map[uint32]uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	counts := make(map[uint32]uint64, len(r.byDeviceID))
+	for _, receiver := range r.byDeviceID {
+		if receiver.hasPID {
+			counts[receiver.pid] = receiver.packets.Load()
+		}
+	}
+	return counts
+}
+
 // heardLocked is told of each authenticated packet of receiver.
 func (r *participantReceiveRegistry) heardLocked(receiver *participantAudioReceiver) {
+	receiver.packets.Add(1)
 	if receiver.awaited.CompareAndSwap(true, false) && r.arrival != nil {
 		r.arrival(receiver.pid)
 	}
@@ -979,8 +1003,8 @@ func (r *participantReceiveRegistry) noteVideoStanza(device types.JID, state int
 }
 
 // unreadable says why nothing can be read from the packets of header's stream, and whose it
-// is (streamOwner).
-func (r *participantReceiveRegistry) unreadable(header rtp.RtpHeader) (pid uint32, stream int, why string) {
+// is (streamOwner). multiParty is UnprotectVideo's.
+func (r *participantReceiveRegistry) unreadable(header rtp.RtpHeader, multiParty bool) (pid uint32, stream int, why string) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	pid, stream = r.streamOwnerLocked(header.Ssrc)
@@ -989,7 +1013,7 @@ func (r *participantReceiveRegistry) unreadable(header rtp.RtpHeader) (pid uint3
 		why = "unknown payload type"
 	case stream < 0 && pid == 0:
 		why = "unknown stream"
-	case r.byVideoSSRC[header.Ssrc] == nil:
+	case !multiParty && r.byVideoSSRC[header.Ssrc] == nil:
 		why = "not the camera's first stream"
 	default:
 		why = "authentication failed"
@@ -1020,9 +1044,9 @@ func (r *participantReceiveRegistry) VideoRepair(packet []byte) (ssrc uint32, re
 }
 
 // auxiliary calls read, under the locks, with the decrypted payload of an authenticated packet
-// of a participant's stream other than those with a pipeline of their own. any: also of one whose
-// SSRC says nothing.
-func (r *participantReceiveRegistry) auxiliary(packet []byte, any bool, read func(receiver *participantAudioReceiver, payload []byte)) {
+// of a participant's stream other than those with a pipeline of their own. adopt: also of one
+// whose SSRC says nothing (streamReceiver).
+func (r *participantReceiveRegistry) auxiliary(packet []byte, adopt bool, read func(receiver *participantAudioReceiver, payload []byte)) {
 	header, ok := rtp.ParseRtpHeader(packet)
 	if !ok {
 		return
@@ -1030,7 +1054,7 @@ func (r *participantReceiveRegistry) auxiliary(packet []byte, any bool, read fun
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	receiver := r.bySRTCPSSRC[header.Ssrc]
-	if receiver == nil && any {
+	if receiver == nil && adopt {
 		receiver = r.streamReceiver(header.Ssrc, packet)
 	}
 	if receiver == nil {

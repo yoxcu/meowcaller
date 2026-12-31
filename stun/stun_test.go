@@ -2,10 +2,13 @@ package stun
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -298,5 +301,41 @@ func TestPongMatching(t *testing.T) {
 	var wrong [12]byte
 	if IsWhatsappPong(pong[:], wrong[:]) {
 		t.Error("pong with wrong tx falsely matched")
+	}
+}
+
+// TestWithoutReceiverSubscriptions checks the first of the two allocates captured of WhatsApp
+// Web: the complete one's other attributes in their order, under its own transaction and MAC.
+func TestWithoutReceiverSubscriptions(t *testing.T) {
+	key := []byte("key")
+	full := BuildWasmStunAllocateRequestWithGroupSubscriptionsAndHBHFEC([12]byte{1}, []byte("token"), [6]byte{2},
+		[9]uint32{1, 2, 3, 4, 5, 6, 7, 8, 9}, 10, [2]uint32{11, 12}, []uint32{1, 2}, key)
+	early := WithoutReceiverSubscriptions(full, [12]byte{9}, key)
+	var body []byte
+	for _, a := range ParseStunAttributes(full) {
+		if a.AttrType != attrReceiverSubscriptions && a.AttrType != attrMessageIntegrity {
+			body = append(body, stunAttr(a.AttrType, a.Value)...)
+		}
+	}
+	var types []uint16
+	for _, a := range ParseStunAttributes(early) {
+		types = append(types, a.AttrType)
+	}
+	if want := []uint16{attrRelayToken, attrSenderSubscriptionsV2, attrStreamDescriptors, attrParticipantCount,
+		attrWasmRelayEndpoint, attrMessageIntegrity}; !slices.Equal(types, want) {
+		t.Errorf("attributes %#x, want %#x", types, want)
+	}
+	if !bytes.Equal(early[20:20+len(body)], body) {
+		t.Error("an attribute changed")
+	}
+	if tx, _ := StunTransactionID(early); !bytes.Equal(tx, append([]byte{9}, make([]byte, 11)...)) {
+		t.Errorf("transaction %x", tx)
+	}
+	header := stunPseudoHeader(MsgAllocateRequest, uint16(len(early)-20), [12]byte{9})
+	mac := hmac.New(sha1.New, key)
+	mac.Write(header[:])
+	mac.Write(body)
+	if attrs := ParseStunAttributes(early); !bytes.Equal(attrs[len(attrs)-1].Value, mac.Sum(nil)) {
+		t.Error("the MAC is not over this packet")
 	}
 }

@@ -21,26 +21,33 @@ func (it *inviteTest) lobbyAck(media, state string) *waBinary.Node {
 	return &waBinary.Node{Tag: "ack", Attrs: waBinary.Attrs{"class": "call", "type": "lobby"}, Content: []waBinary.Node{info}}
 }
 
-// join runs JoinGroupCall with answer as the lobby's (nil: it never comes) and returns the
-// queries sent.
-func (it *inviteTest) join(answer *waBinary.Node, fail error) (queries []waBinary.Node, err error) {
+// lobby has the lobby query answered with answer (nil: it never comes) or fail, and returns
+// where the queries sent are collected.
+func (it *inviteTest) lobby(answer *waBinary.Node, fail error) *[]waBinary.Node {
+	queries := new([]waBinary.Node)
 	it.eng.requestCallNode = func(ctx context.Context, n waBinary.Node, id string) (*waBinary.Node, error) {
 		if n.Attrs["id"] != id {
 			it.Errorf("the query's ID is %v, the awaited one %s", n.Attrs["id"], id)
 		}
-		queries = append(queries, n)
+		*queries = append(*queries, n)
 		if answer == nil && fail == nil {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
 		return answer, fail
 	}
+	return queries
+}
+
+// join runs JoinGroupCall with that lobby and returns the queries sent.
+func (it *inviteTest) join(answer *waBinary.Node, fail error) ([]waBinary.Node, error) {
+	queries := it.lobby(answer, fail)
 	call, err := it.eng.c.JoinGroupCall(it.Context(), "CID", it.member)
 	if call != nil {
 		it.call = call
 		call.OnEnd(func(reason string) { it.ended <- reason })
 	}
-	return queries, err
+	return *queries, err
 }
 
 // Going into a call that runs: one lobby query, one accept and no preaccept, nobody rings;
@@ -85,7 +92,25 @@ func TestJoinGroupCall(t *testing.T) {
 	}
 }
 
-// Every answer that does not let us in: the error, nothing sent but the query, no call left.
+// CheckGroupCall sends the query of a join and nothing else: no call is entered.
+func TestCheckGroupCall(t *testing.T) {
+	inviteCall(t, func(it *inviteTest) {
+		queries := it.lobby(it.lobbyAck("audio", "connected"), nil)
+		if err := it.eng.c.CheckGroupCall(it.Context(), "CID", it.member); err != nil {
+			t.Errorf("a call that runs: %v", err)
+		}
+		if len(*queries) != 1 || (*queries)[0].GetChildren()[0].Tag != "lobby" {
+			t.Errorf("queries %v", *queries)
+		}
+		it.sends("the check", "")
+		if it.entry() != nil {
+			t.Error("a call was entered")
+		}
+	})
+}
+
+// Every answer that does not let us in, or that CheckGroupCall finds no call with: the error,
+// nothing sent but the query, no call left.
 func TestJoinGroupCallNotIn(t *testing.T) {
 	sendErr := errors.New("socket closed")
 	other := func(it *inviteTest) *waBinary.Node {
@@ -128,10 +153,13 @@ func TestJoinGroupCallNotIn(t *testing.T) {
 				if tc.answer != nil {
 					answer = tc.answer(it)
 				}
-				_, err := it.join(answer, tc.fail)
-				if err == nil || tc.want != nil && !errors.Is(err, tc.want) ||
-					tc.want == nil && (errors.Is(err, ErrGroupCallOver) || errors.Is(err, ErrGroupCallUnknown)) {
-					t.Errorf("error %v, want %v", err, tc.want)
+				_, joined := it.join(answer, tc.fail)
+				checked := it.eng.c.CheckGroupCall(it.Context(), "CID", it.member)
+				for _, err := range []error{joined, checked} {
+					if err == nil || tc.want != nil && !errors.Is(err, tc.want) ||
+						tc.want == nil && (errors.Is(err, ErrGroupCallOver) || errors.Is(err, ErrGroupCallUnknown)) {
+						t.Errorf("error %v, want %v", err, tc.want)
+					}
 				}
 				it.sends("the join", "")
 				if it.entry() != nil {

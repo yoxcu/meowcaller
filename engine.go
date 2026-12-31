@@ -149,6 +149,8 @@ type engineCall struct {
 	// that stanza ends the call (onCallAck).
 	entryID string
 
+	relayReports relayReports // the others' latencies, for the election of the group's relay
+
 	// accepted: this device sent (or is sending) its <accept>, or must not send one any
 	// more; EndLocally then refuses.
 	accepted bool
@@ -1041,7 +1043,7 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
 // relay election). It does not send the accept; Answer does.
 func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 	m := e.lookup(ev.CallID)
-	if m == nil || m.direction != CallDirectionIncoming {
+	if m == nil {
 		return
 	}
 	rl := findChild(ev.Data, "relaylatency")
@@ -1055,11 +1057,17 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 			continue
 		}
 		ag := te.AttrGetter()
+		latency, ok := decodeLatency(ag.String("latency"))
 		probes = append(probes, rlProbe{
-			latency:   decodeLatency(ag.String("latency")),
+			latency: latency, readable: ok,
 			relayName: ag.String("relay_name"),
 			addr:      nodeBytes(te),
 		})
+	}
+	transactionID, _ := strconv.ParseUint(rl.AttrGetter().OptionalString("transaction-id"), 10, 32)
+	e.noteRelayReport(ev.CallID, ev.From, uint32(transactionID), probes)
+	if m.direction != CallDirectionIncoming {
+		return
 	}
 	for _, p := range probes {
 		resp := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
@@ -1311,7 +1319,8 @@ func sharesUserWithAny(devices []types.JID, jid types.JID) bool {
 
 // rlProbe is one relay candidate from a relaylatency probe.
 type rlProbe struct {
-	latency   uint32
+	latency   uint32 // 0 also if it was not readable
+	readable  bool
 	relayName string
 	addr      []byte
 }
@@ -1952,6 +1961,7 @@ type relayData struct {
 	relayTokens   [][]byte // indexed <token id=…>
 	endpoints     []relayEndpoint
 	peerJID       types.JID
+	elected       string // the relay to use if it is listed and not FNA; "": none was elected
 }
 
 func nodeBytes(n *waBinary.Node) []byte {
@@ -2010,12 +2020,12 @@ func findChild(n *waBinary.Node, tag string) *waBinary.Node {
 }
 
 // decodeLatency reverses the relay-latency wire encoding (0x2000000 + rttMs).
-func decodeLatency(enc string) uint32 {
+func decodeLatency(enc string) (ms uint32, ok bool) {
 	v, err := strconv.ParseUint(enc, 10, 32)
 	if err != nil || v < 0x0200_0000 {
-		return 0
+		return 0, false
 	}
-	return uint32(v) - 0x0200_0000
+	return uint32(v) - 0x0200_0000, true
 }
 
 func attrUint(n *waBinary.Node, key string) uint32 {
@@ -2109,11 +2119,16 @@ func parseRelayData(node *waBinary.Node) *relayData {
 	return rd
 }
 
-// getMediaRelayEndpoint prefers an outbound (non-FNA, auth_token_id≠0) endpoint, else
-// any non-FNA, else the first. For an inbound call the caller's uplink RTP lands on their
-// FNA-marked relay, so we must allocate on that same relay or the relay never bridges the
-// peer's media (the callee connects but hears nothing).
+// getMediaRelayEndpoint is the elected relay's endpoint. Without one it prefers an outbound
+// (non-FNA, auth_token_id≠0) endpoint, else any non-FNA, else the first. For an inbound call the
+// caller's uplink RTP lands on their FNA-marked relay, so we must allocate on that same relay or
+// the relay never bridges the peer's media (the callee connects but hears nothing).
 func getMediaRelayEndpoint(rd *relayData, inbound bool) *relayEndpoint {
+	for i := range rd.endpoints {
+		if e := &rd.endpoints[i]; rd.elected != "" && !e.isFNA && e.relayName == rd.elected {
+			return e
+		}
+	}
 	if inbound {
 		for i := range rd.endpoints {
 			if e := &rd.endpoints[i]; e.isFNA {

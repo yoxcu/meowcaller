@@ -3,10 +3,12 @@ package meowcaller
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/stun"
@@ -32,16 +34,9 @@ type allocateAnswer struct {
 	code        uint16 // of an error, 0 if it names none
 }
 
-func newGroupRelayAllocateStateWithHBHFEC(
-	initial, initialKey []byte,
-	hbhFECSSRCs [2]uint32,
-) *groupRelayAllocateState {
+func newGroupRelayAllocateStateWithHBHFEC(hbhFECSSRCs [2]uint32) *groupRelayAllocateState {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/89ebce510859a415ef19e9b5d74b0006b60ba634/datasheets/group-video-reactions.md#L47-L53
-	return &groupRelayAllocateState{
-		packet:      bytes.Clone(initial),
-		key:         bytes.Clone(initialKey),
-		hbhFECSSRCs: hbhFECSSRCs,
-	}
+	return &groupRelayAllocateState{hbhFECSSRCs: hbhFECSSRCs}
 }
 
 func (s *groupRelayAllocateState) Current() []byte {
@@ -120,6 +115,55 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	s.answer = allocateAnswer{}
 	s.hasGroup = true
 	return true, nil
+}
+
+// joinAllocateGap is the time between the two allocates of JoinRunning. [Captured of WhatsApp Web.]
+const joinAllocateGap = 59 * time.Millisecond
+
+// JoinRunning sends on a new connection the allocates with which WhatsApp Web enters a call that
+// two or more others are in: first without the receiver subscriptions, then the complete one,
+// which the keepalive repeats. Of the orders tried live it is the one used since; that it matters
+// is not proven.
+func (s *groupRelayAllocateState) JoinRunning(
+	ctx context.Context,
+	ch relayChannel,
+	endpoint *relayEndpoint,
+	relayUpdate *groupCallRelay,
+	streamSSRCs [9]uint32,
+	appDataSSRC uint32,
+	participantPIDs []uint32,
+) error {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/99134bb900df3ee83a69d9a38112e623817597ae/datasheets/group-video-reactions.md#L36-L53
+	var early, tx [12]byte
+	if _, err := rand.Read(early[:]); err != nil {
+		return err
+	}
+	if _, err := rand.Read(tx[:]); err != nil {
+		return err
+	}
+	sent, err := s.ApplyWithSubscriptions(endpoint, relayUpdate, streamSSRCs, appDataSSRC, participantPIDs, 0, tx, func(packet []byte) error {
+		if _, err := ch.Send(stun.WithoutReceiverSubscriptions(packet, early, relayUpdate.Key)); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(joinAllocateGap):
+		}
+		_, err := ch.Send(packet)
+		return err
+	})
+	if err == nil && !sent {
+		err = fmt.Errorf("meowcaller: no allocate for the running group call")
+	}
+	return err
+}
+
+// Started takes over the 1:1 allocate that a connection began with.
+func (s *groupRelayAllocateState) Started(packet, key []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.packet, s.key = bytes.Clone(packet), bytes.Clone(key)
 }
 
 // Answered takes a packet from the relay. news reports whether it is an answer to the current
@@ -257,18 +301,24 @@ func (r *groupCallRelay) token(id uint32) ([]byte, error) {
 }
 
 // moveTarget is the endpoint a group call's media has to move to: the one a new call would
-// pick, once the allocation no longer lists the address current is connected to. nil: stay.
-func (r *groupCallRelay) moveTarget(current *relayEndpoint) (*relayEndpoint, error) {
+// pick, once the allocation no longer lists the address current is connected to, or wanted if
+// that is listed. nil: stay.
+func (r *groupCallRelay) moveTarget(current *relayEndpoint, wanted string) (*relayEndpoint, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/commit/17143176fe4aee1b6af2231ce7c2c1ac35076132 (groupRelayMigrationTarget)
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5d8f97fe2d73f96d2e042769b432be56b6dc747b/wacore/src/voip/engine.rs#L1883-L1948
-	if _, at := r.listed(current); at {
+	_, at := r.listed(current)
+	if at && (wanted == "" || wanted == current.relayName) {
 		return nil, nil
 	}
 	rd, err := groupRelayData(groupCallUpdate{Relay: r})
 	if err != nil {
 		return nil, err
 	}
+	rd.elected = wanted
 	target := getMediaRelayEndpoint(rd, false)
+	if at && target.relayName != wanted { // it is not listed (any more)
+		return nil, nil
+	}
 	// Without its credentials the relay would refuse us: do not leave the current one for it.
 	if len(r.Key) == 0 {
 		return nil, fmt.Errorf("meowcaller: group relay has no key")
@@ -287,38 +337,58 @@ var errGroupRelayLost = errors.New("meowcaller: lost the group call's relay")
 // that is news to the relay.
 type allocateGroupRelay func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (sent bool, err error)
 
-// refreshGroupRelay brings the media in line with the relay the call's roster names. It
-// moves the link there when the relay we are on is no longer listed, and reports whether
-// it sent an allocate. A group call we start moves so when the first member joins.
+// refreshGroupRelay brings the media in line with the relay that el says, which is one the call's
+// roster lists, and reports whether it sent an allocate. A group call we start moves so when the
+// first member joins.
 //
 // The new channel is allocated before it takes over, so no RTP reaches a relay that does
-// not know us. Each round reads the roster anew: it can change during the dial. A target
-// that cannot be reached ends the media (errGroupRelayLost) unless the roster has meanwhile
-// named another one, or the relay we are on again.
+// not know us. Each round reads the roster anew: it can change during the dial. If the relay we
+// are on is not listed any more and none that is can be reached, the media ends
+// (errGroupRelayLost).
+//
+// While el holds, the media stays where it is. A relay that is not listed any more gets the
+// allocate it had, and may go away: the move counts as begun.
 func (e *engine) refreshGroupRelay(
 	ctx context.Context,
 	callID string,
 	link *relayLink,
+	el *relayElector,
 	allocate allocateGroupRelay,
 ) (sent, moved bool, err error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/commit/17143176fe4aee1b6af2231ce7c2c1ac35076132 (migrateGroupRelay)
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5d8f97fe2d73f96d2e042769b432be56b6dc747b/src/voip/transport/native.rs#L850-L864
-	defer link.endMove()
+	el.leaving = false
+	defer func() {
+		if !el.leaving {
+			link.endMove()
+		}
+	}()
 	var failed relayAddress
 	var failure error
 	for {
+		at := link.Endpoint()
+		wanted, hold := el.next(time.Now(), at.relayName)
 		roster, follow := e.groupRelayRoster(callID)
 		if roster == nil {
 			return sent, moved, nil
 		}
+		if wanted != "" && roster.Relay.TransactionID != el.transactionID {
+			continue // it came just now
+		}
+		_, listed := roster.Relay.listed(at)
+		if follow && hold && !listed {
+			link.startMove()
+			el.leaving = true
+			return sent, moved, nil
+		}
 		var next *relayEndpoint
-		if follow {
-			if next, err = roster.Relay.moveTarget(link.Endpoint()); err != nil {
+		if follow && !hold {
+			if next, err = roster.Relay.moveTarget(at, wanted); err != nil {
 				return sent, moved, err
 			}
 		}
 		if next == nil {
-			again, err := allocate(link.Endpoint(), roster, link.SendFirst)
+			again, err := allocate(at, roster, link.SendFirst)
 			return sent || again, moved, err
 		}
 		if failure != nil && next.addresses[0] == failed {
@@ -328,15 +398,23 @@ func (e *engine) refreshGroupRelay(
 		}
 		e.c.log.Info().
 			Str("call_id", callID).
-			Str("from", link.Endpoint().relayName).
+			Str("from", at.relayName).
 			Str("to", next.relayName).
-			Msg("the group call's relay moved, reconnecting media")
+			Bool("listed", listed).
+			Bool("tried", el.trying).Msg("the group call's relay moved, reconnecting media")
 		link.startMove()
 		if err = e.moveGroupRelay(ctx, link, next, roster, allocate); err != nil {
+			if ctx.Err() != nil {
+				return sent, moved, err
+			}
 			failed, failure = next.addresses[0], err
+			if next.relayName == wanted {
+				el.failed(wanted, at.relayName, listed)
+			}
 			continue
 		}
 		e.c.log.Info().Str("call_id", callID).Str("relay_name", next.relayName).Msg("media runs over the new relay")
+		el.moved(next.relayName)
 		sent, moved, failure = true, true, nil
 	}
 }

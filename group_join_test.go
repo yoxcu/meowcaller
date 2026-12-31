@@ -1,9 +1,11 @@
 package meowcaller
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/purpshell/meowcaller/stun"
@@ -109,4 +111,64 @@ func TestRelayAnswerToAnAllocateIsLogged(t *testing.T) {
 	answer(stun.MsgAllocateError, current, refusal...)
 	answer(stun.MsgAllocateError, current, refusal...)
 	expect("an error", 1, 1)
+}
+
+// Media that starts while two others are connected sends what WhatsApp Web does: an allocate
+// without the receiver subscriptions, the complete one 59 ms later, and the media after that.
+// With one other it is the 1:1 allocate, and the group's follows at once.
+func TestFirstAllocatesOfAJoin(t *testing.T) {
+	for _, both := range []bool{true, false} {
+		joinCall(t, func(jt *joinTest) {
+			info := jt.rosterNode("6", true, false)
+			if both {
+				info = jt.crowd("6", true)
+			}
+			jt.update(info, inviteRelay(relayA, "k", "1"))
+			jt.memberKey(6)
+			ch := jt.up(relayA)
+			synctest.Wait()
+			first := <-ch.sent
+			if _, pids := allocateContent(first); len(pids) != 0 {
+				t.Errorf("the first allocate subscribes to %v", pids)
+			}
+			if len(stun.ParseStunAttributes(first)) != map[bool]int{true: 6, false: 4}[both] {
+				t.Errorf("the first allocate has %d attributes", len(stun.ParseStunAttributes(first)))
+			}
+			if both {
+				time.Sleep(joinAllocateGap - time.Millisecond)
+				synctest.Wait()
+				if len(ch.sent) > 0 {
+					t.Fatal("something follows before its time")
+				}
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				second := <-ch.sent
+				if token, pids := allocateContent(second); token != "token k" || !slices.Equal(pids, []uint32{2, 3}) {
+					t.Errorf("the second allocate has %q and %v", token, pids)
+				}
+				if bytes.Equal(first[8:20], second[8:20]) {
+					t.Error("both have one transaction")
+				}
+				jt.logged("joining a running group call at its relay", 1)
+				return
+			}
+			ch.allocateFor(t, "token k", 2)
+			jt.logged("joining a running group call at its relay", 0)
+		})
+	}
+}
+
+// A hangup between the two allocates ends it there.
+func TestHangupBetweenTheFirstAllocates(t *testing.T) {
+	joinCall(t, func(jt *joinTest) {
+		jt.enters(relayA)
+		ch := jt.up(relayA)
+		synctest.Wait()
+		_ = jt.call.Hangup()
+		synctest.Wait()
+		jt.isClosed(ch, "the connection")
+		if len(ch.sent) != 1 {
+			t.Errorf("%d packets were sent, want the first allocate only", len(ch.sent))
+		}
+	})
 }
