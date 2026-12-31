@@ -109,6 +109,36 @@ func TestVideoHeaderMatchesAndroidCapture(t *testing.T) {
 	}
 }
 
+// The fast RR is the element a phone sent, behind the other ones, and changes nothing else.
+func TestFastRR(t *testing.T) {
+	header := RtpHeader{PayloadType: RtpPayloadTypeH264, VideoExtension: &VideoRtpExtension{
+		MediaFrameInfo: 0x20, TransportSequence: 0x0102}}
+	without := EncodeRtpHeader(&header)
+	header.VideoExtension.FastRR = &FastRR{Rate: 149345, Capacity: 1170511, State: 1}
+	with := EncodeRtpHeader(&header)
+	if got, want := hex.EncodeToString(without[12:]), "debe00033020510000610000910102"+"00"; got != want {
+		t.Errorf("without one: %s, want %s", got, want)
+	}
+	if got, want := hex.EncodeToString(with[12:]), "debe00063020510000610000910102"+"d8090247610011dc4f01"+"000000"; got != want {
+		t.Errorf("with one: %s, want %s", got, want)
+	}
+	if !bytes.Equal(with[:12], without[:12]) {
+		t.Errorf("the fixed header changed: %x, %x", with[:12], without[:12])
+	}
+	if n, ok := RtpHeaderByteLength(with); !ok || n != len(with) {
+		t.Errorf("header length %d, %t, want %d", n, ok, len(with))
+	}
+	if h, ok := ParseRtpHeader(with); !ok || h.VideoExtension == nil || h.VideoExtension.TransportSequence != 0x0102 {
+		t.Errorf("our own header reads as %+v", h.VideoExtension)
+	}
+	frame := uint16(7)
+	header.VideoExtension.FrameNumber = &frame
+	header.VideoExtension.FastRR = &FastRR{Rate: 1 << 25}
+	if got, want := hex.EncodeToString(EncodeRtpHeader(&header)[12:]), "debe0006"+"32200007510000610000910102"+"d809ffffff0000000000"+"00"; got != want {
+		t.Errorf("a rate of more than 24 bits: %s, want %s", got, want)
+	}
+}
+
 func TestVideoStreamUsesOneTimestampPerAccessUnit(t *testing.T) {
 	stream := NewVideoRtpStream(0x11223344, 4500)
 	first := stream.NextPacket(false, VideoMediaFrameInfoIDR)

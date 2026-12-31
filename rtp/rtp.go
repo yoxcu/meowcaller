@@ -128,6 +128,32 @@ type VideoRtpExtension struct {
 	InitialBandwidth  uint16
 	ShortOffset       int16
 	TransportSequence uint16
+	FastRR            *FastRR // to send, nil: none; not read from a received packet
+}
+
+// FastRR is WhatsApp's "fast RR": what the receiver of a video stream tells its sender about
+// the link, in the header of its own video packets and about once a second. A phone in a 1:1
+// call takes the capacity for its first jump in bitrate. See datasheets/fast-rr.md.
+type FastRR struct {
+	Rate     uint32 // bit/s, at most 24 bits on the wire: the estimated bandwidth, 0: none
+	Capacity uint32 // bit/s: the measured capacity of the link, 0: none
+	State    uint8  // 0 with a FastRR without values, else 1
+}
+
+const (
+	// fastRRExtension is the element with a FastRR.
+	fastRRExtension = 13
+	// fastRRLayout is the first of its nine bytes, a bit set of what follows: 1 the rate, 8 the
+	// capacity with its state. No other was seen.
+	fastRRLayout = 9
+	fastRRLen    = 9
+)
+
+func (r *FastRR) append(ext []byte) []byte {
+	ext = append(ext, fastRRExtension<<4|(fastRRLen-1))
+	ext = binary.BigEndian.AppendUint32(ext, fastRRLayout<<24|min(r.Rate, 1<<24-1))
+	ext = binary.BigEndian.AppendUint32(ext, r.Capacity)
+	return append(ext, r.State)
 }
 
 func (e *VideoRtpExtension) encode() []byte {
@@ -146,6 +172,9 @@ func (e *VideoRtpExtension) encode() []byte {
 	ext = binary.BigEndian.AppendUint16(ext, uint16(e.ShortOffset))
 	ext = append(ext, 0x91)
 	ext = binary.BigEndian.AppendUint16(ext, e.TransportSequence)
+	if e.FastRR != nil {
+		ext = e.FastRR.append(ext)
+	}
 	for len(ext)%4 != 0 {
 		ext = append(ext, 0)
 	}

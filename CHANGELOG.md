@@ -7,6 +7,18 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/fast-rr — `implemented`
+
+- 1:1 video calls: about once a second a video packet of ours tells the peer what the link
+  carries, WhatsApp's "fast RR" (`rtp.FastRR`, header extension element 13,
+  `datasheets/fast-rr.md`). Live, told a fixed 1.5 Mbit/s, a phone sent 590 kbit/s after 4.5 s
+  and 640x424 after 5.7 s; untold, 110 kbit/s and 320x212 for the whole call.
+  - The capacity is measured, from the gaps between the packets of one picture, and never more
+    than 1.5 Mbit/s. From 5 % loss on it is no more than what we receive. Nothing is told before
+    ten such gaps or while nothing comes of the peer. This has not run live; over the packet
+    times of the two calls above it gives 1.5 Mbit/s throughout.
+  - It needs our camera. Not in group calls.
+
 ### engine/group-video — `implemented`
 
 - A member's camera that goes on in another stream, under an SSRC that is not derived from

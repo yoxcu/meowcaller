@@ -678,7 +678,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	vsender := &videoSender{
 		pipe: txVideoPipe, stream: senders.videoStream,
 		ch: ch, ssrc: videoSelfSsrc, callID: callID, keyframeRequired: true,
-		log: log, diag: e.c.diag, call: call,
+		log: log, diag: e.c.diag, call: call, capacity: linkCapacity{log: log},
 	}
 	if call != nil {
 		vsender.requestIDR = call.requestVideoKeyframe
@@ -948,6 +948,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					if peerCameraOff {
 						videoReports = nil
 					}
+					for _, report := range videoReports {
+						vsender.capacity.reported(report)
+					}
 				}
 				videoReported = videoStats.PacketsSent
 				if call != nil {
@@ -1059,6 +1062,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		if err != nil {
 			return fmt.Errorf("relay recv: %w", err)
 		}
+		arrived := time.Now()
 		currentRosterGeneration, activeReceivers := audioReceivers.ActiveReceiverSnapshot()
 		if !hasRosterGeneration || currentRosterGeneration != rosterGeneration {
 			for receiver, state := range videoReceiveStates {
@@ -1256,6 +1260,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 						Float64("silent_s", silence.Seconds()).Msg("a silent camera sends again")
 				}
 				videoState.extensions.packet(log, media, pkt, len(activeReceivers))
+			} else {
+				vsender.capacity.packet(arrived, vh, len(pkt))
 			}
 			if videoWirePacket < videoWirePacketLimit {
 				headerLen, _ := rtp.RtpHeaderByteLength(pkt)
@@ -1620,6 +1626,7 @@ type videoSender struct {
 	requestIDR       func()
 	congestionAsked  time.Time   // the last key frame request for a congestion drop
 	congestionAsk    *time.Timer // the next one, held back by videoPLIInterval; nil: none
+	capacity         linkCapacity
 	log              zerolog.Logger
 	diag             *diag.Recorder
 }
@@ -1830,6 +1837,7 @@ func (vs *videoSender) protectAccessUnitLocked(au []byte, duration time.Duration
 	packets := make([][]byte, 0, len(payloads))
 	for i, payload := range payloads {
 		header := vs.stream.NextPacket(i == len(payloads)-1, mediaFrameInfo)
+		header.VideoExtension.FastRR = vs.capacity.fastRR(time.Now())
 		packet, err := vs.pipe.ProtectRTP(&header, payload)
 		if err == nil {
 			packets = append(packets, packet)
