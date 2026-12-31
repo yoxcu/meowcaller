@@ -46,13 +46,17 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   member went out with the roster, before that member was at the relay, and all repeats
   had its transaction ID. That this is why a second member at times got none of our
   media is a guess.
+- With two or more others in the call, who joins last now gets our media: it goes out over
+  a new connection to the relay, opened 1 s after their first packet, or 5 s after the roster
+  without one, while the first one goes on receiving. Before, they did not see or hear us. Live,
+  with two others, they do right away (`datasheets/group-relay-connections.md`).
+- That new connection is closed again when one other is left, and new allocates go out on the
+  first one only. A member who left and came back while both were open cost us all we receive,
+  once, live; that this was the cause is inferred. Since then members came back without that.
 - Group media in relay envelopes of any length is read. Only three lengths were known, and all
   others were dropped: live, after joining a running call, everything for 3 s.
-- The relay is asked for a member who joins once the key for them is installed, or after
-  a second. Before, it was asked at once to forward our media to them, which for some
-  0.1 s was under a key they never had. Each waits for their own key only, whoever else
-  joins or leaves, and the others stay supplied. Nobody waits when the relay moves, and
-  for the first allocate.
+- The relay is asked for a member as soon as the roster has them. It used to wait for the
+  key for them; that did not help them, and may have harmed.
 - The relay's answer to an allocate is logged: once for each new one that it accepts,
   and an error with its code and the number of members asked for. Nothing else
   follows from an error yet.

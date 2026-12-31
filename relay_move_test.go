@@ -68,6 +68,13 @@ func (c *fakeRelayChannel) Close() error {
 	return nil
 }
 
+// beside is another channel that records into c's packets.
+func (c *fakeRelayChannel) beside() *fakeRelayChannel {
+	other := newFakeRelayChannel()
+	other.sent = c.sent
+	return other
+}
+
 // next is the next packet we sent to the relay.
 func (c *fakeRelayChannel) next(t *testing.T) []byte {
 	t.Helper()
@@ -486,15 +493,11 @@ func TestGroupCallRelayMovesAgain(t *testing.T) {
 	})
 }
 
-// Who is in the call can change without a new relay allocation: the relay is told once the
-// key for it is there, at once if that is so already or if somebody left,
+// Who is in the call can change without a new relay allocation: the relay is told at once,
 // and the keepalive goes on with the new subscription.
 func TestGroupCallTellsItsRelayWhoJoined(t *testing.T) {
 	mt := newMoveTest(t)
 	a := mt.start()
-	if err := mt.eng.installGroupEpoch("CID", 2, iota32(), GroupKeyOurs); err != nil {
-		t.Fatal(err)
-	}
 	at := time.Now()
 	mt.roster(2, true, "")
 	a.allocateFor(t, "token of "+relayA, 2)

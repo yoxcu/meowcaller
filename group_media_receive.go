@@ -139,8 +139,8 @@ type participantReceiveRegistry struct {
 	log              zerolog.Logger
 	names            jidNames
 	carriedUnread    sync.Once
-	audience         func() // onAudience's; nil: none
-	arrival          func() // onArrival's; nil: none
+	audience         func()           // onAudience's; nil: none
+	arrival          func(pid uint32) // onArrival's; nil: none
 }
 
 func newParticipantReceiveRegistry(
@@ -671,13 +671,6 @@ func (r *participantReceiveRegistry) applyGroupRawEpochLocked(transactionID uint
 	return nil
 }
 
-// KeyTransactionID is the roster transaction of the installed key, 0 if there is none.
-func (r *participantReceiveRegistry) KeyTransactionID() uint32 {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.installedEpoch.transactionID
-}
-
 // onAudience makes changed run whenever a participant joins or a new key is installed, nil:
 // no more. It is called under the registry's lock.
 func (r *participantReceiveRegistry) onAudience(changed func()) {
@@ -694,7 +687,7 @@ func (r *participantReceiveRegistry) audienceChangedLocked() {
 
 // onArrival makes arrived run at the first authenticated packet, of any stream, under each PID
 // a roster brings, nil: no more. It is called under the registry's lock.
-func (r *participantReceiveRegistry) onArrival(arrived func()) {
+func (r *participantReceiveRegistry) onArrival(arrived func(pid uint32)) {
 	r.mu.Lock()
 	r.arrival = arrived
 	r.mu.Unlock()
@@ -703,7 +696,7 @@ func (r *participantReceiveRegistry) onArrival(arrived func()) {
 // heardLocked is told of each authenticated packet of receiver.
 func (r *participantReceiveRegistry) heardLocked(receiver *participantAudioReceiver) {
 	if receiver.awaited.CompareAndSwap(true, false) && r.arrival != nil {
-		r.arrival()
+		r.arrival(receiver.pid)
 	}
 }
 

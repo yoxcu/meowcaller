@@ -693,28 +693,32 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	})
 	audienceTimer.Stop()
 	defer audienceTimer.Stop()
-	audioReceivers.onAudience(func() {
-		audienceTimer.Reset(audienceSettle)
-		refreshRelay() // a member may wait for the key
-	})
+	audioReceivers.onAudience(func() { audienceTimer.Reset(audienceSettle) })
 	defer audioReceivers.onAudience(nil)
 	var arrivals atomic.Uint64 // of members the relay was asked for
-	audioReceivers.onArrival(func() {
+	uplink := newGroupUplink(refreshRelay, func(ctx context.Context) error {
+		if err := e.openUplink(ctx, ch, allocateState); err != nil {
+			return err
+		}
+		// Who gets our media only now cannot decode our camera before its next IDR.
+		if call != nil {
+			call.requestVideoKeyframe()
+		}
+		return nil
+	}, func() {
+		if ch.dropUplink() {
+			log.Info().Msg("one other is left: our media goes over the first relay connection again")
+		}
+	}, log)
+	ch.onUplinkLost(uplink.lost)
+	defer uplink.stop()
+	audioReceivers.onArrival(func(pid uint32) {
+		uplink.heard(time.Now(), pid)
 		arrivals.Add(1)
 		refreshRelay()
 	})
 	defer audioReceivers.onArrival(nil)
-	holdOver := time.AfterFunc(groupJoinKeyWait, refreshRelay)
-	holdOver.Stop()
-	defer holdOver.Stop()
 	allocateGroup := func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (bool, error) {
-		pids, wait := allocateState.HoldJoin(
-			endpoint, roster.TransactionID, audioReceivers.KeyTransactionID(),
-			connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID), time.Now(),
-		)
-		if wait > 0 {
-			holdOver.Reset(wait)
-		}
 		var tx [12]byte
 		if _, err := rand.Read(tx[:]); err != nil {
 			return false, fmt.Errorf("generate group relay transaction ID: %w", err)
@@ -724,7 +728,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			roster.Relay,
 			streamSsrcs,
 			appDataSelfSsrc,
-			pids,
+			connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID),
 			arrivals.Load(),
 			tx,
 			func(packet []byte) error {
@@ -743,6 +747,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		// The relay can have moved while we were still dialling the first one.
 		if _, _, err = e.refreshGroupRelay(ctx, callID, ch, allocateGroup); err != nil {
 			return fmt.Errorf("send initial group relay allocation: %w", err)
+		}
+		if roster, follow := e.groupRelayRoster(callID); follow {
+			uplink.roster(ctx, time.Now(), connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID))
 		}
 		audioReception.Retain(audioReceivers.ActiveAudioSSRCs())
 		videoReception.Retain(audioReceivers.ActiveVideoSSRCs())
@@ -784,6 +791,10 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				}
 				if moved {
 					vsender.relayReconnected() // what was in flight to the old relay is lost
+					uplink.moved(time.Now())
+				}
+				if roster, follow := e.groupRelayRoster(callID); follow {
+					uplink.roster(ctx, time.Now(), connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID))
 				}
 				allocateSent = sent
 				activeParticipantIDs := audioReceivers.ActiveParticipantIDs()
@@ -798,15 +809,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					audioPlayoutMu.Unlock()
 				}
 			}
+			var again []byte
 			if !allocateSent {
-				if err := allocateState.SendCurrent(func(packet []byte) error {
-					_, sendErr := ch.Send(packet)
-					return sendErr
-				}); err != nil {
-					return
-				}
+				again = allocateState.Current()
 			}
-			_, _ = ch.Send(ping[:])
+			if err := ch.KeepAlive(again, ping[:]); err != nil && !allocateSent {
+				return
+			}
 			tickCount++
 			e.c.diag.Emit("stun", map[string]any{
 				"event": "keepalive", "tick": tickCount,
@@ -1001,7 +1010,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		pkt, groupWrapped, groupValid := relay.UnwrapGroupForwardingPacket(rawPkt)
 		if !groupValid {
 			if groupForwardingInvalid++; groupForwardingInvalid == 1 {
-				log.Warn().Int("packet_bytes", n).Msg("invalid group-forwarding relay packet")
+				log.Warn().Int("packet_bytes", n).Hex("start", rawPkt[:min(n, 24)]).Msg("invalid group-forwarding relay packet")
 			}
 			continue
 		}
@@ -1070,7 +1079,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			mt, isStun := stun.StunMessageType(pkt)
 			if isStun && mt == stun.MsgBindingRequest {
 				resp, answered, err := allocateState.SendBindingSuccess(pkt, func(packet []byte) error {
-					_, sendErr := ch.Send(packet)
+					_, sendErr := ch.Reply(packet)
 					return sendErr
 				})
 				if err != nil {

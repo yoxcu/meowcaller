@@ -126,6 +126,18 @@ func newGroupVideoTest(t *testing.T) *groupVideoTest {
 	gt.call.OnParticipantVideoFrame(func(f ParticipantVideoFrame) { gt.pictures <- f })
 	gt.call.OnVideoKeyframeRequest(func() { gt.keyframe <- gt.call.VideoWaitsForKeyframe() })
 	gt.ch = gt.start()
+	over := make(chan struct{})
+	t.Cleanup(func() { close(over) }) // before the call ends
+	go func() {
+		for { // an uplink's packets count as the first channel's
+			select {
+			case d := <-gt.dials[relayA]:
+				d.answer <- relayAnswer{ch: gt.ch.beside()}
+			case <-over:
+				return
+			}
+		}
+	}()
 	other := mediaTestJID("333", 7)
 	gt.a, gt.b = newTestCamera(t, gt.self, gt.member, rtp.VideoSlotWord), newTestCamera(t, gt.self, other, rtp.VideoSlotWord)
 	gt.ours = newTestCamera(t, gt.member, gt.self, rtp.VideoSlotWord).ssrc

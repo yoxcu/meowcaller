@@ -7,20 +7,10 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/stun"
 )
-
-// groupJoinKeyWait is how long an allocate that adds a member waits for the member's key.
-const groupJoinKeyWait = time.Second
-
-// groupJoin is a member the relay is not yet asked for.
-type groupJoin struct {
-	since         time.Time
-	transactionID uint32 // of the first roster we saw them in, and of the key they wait for
-}
 
 type groupRelayAllocateState struct {
 	mu            sync.RWMutex
@@ -28,11 +18,10 @@ type groupRelayAllocateState struct {
 	key           []byte
 	endpoint      relayAddress // where the group allocation went
 	transactionID uint32
-	provisional   bool                 // of a relay the offer named (groupCallRelay)
-	pids          []uint32             // whose streams it asks for
-	arrivals      uint64               // the members heard for the first time before it went out
-	joining       map[uint32]groupJoin // by PID, of the latest roster
-	answer        allocateAnswer       // the relay's latest to packet
+	provisional   bool           // of a relay the offer named (groupCallRelay)
+	pids          []uint32       // whose streams it asks for
+	arrivals      uint64         // the members heard for the first time before it went out
+	answer        allocateAnswer // the relay's latest to packet
 	hasGroup      bool
 	hbhFECSSRCs   [2]uint32
 }
@@ -60,55 +49,6 @@ func (s *groupRelayAllocateState) Current() []byte {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return bytes.Clone(s.packet)
-}
-
-func (s *groupRelayAllocateState) SendCurrent(send func([]byte) error) error {
-	// Source of truth: https://github.com/purpshell/meowcaller/blob/bcfb7f0c076b131422c22f024dfff080448e70f4/datasheets/group-media-relay-refresh.md#L59-L67
-	if send == nil {
-		return fmt.Errorf("meowcaller: relay keepalive send is nil")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return send(s.packet)
-}
-
-// HoldJoin takes from the roster of transactionID the members to ask the relay for now: all
-// but those who joined and whose key is still to come. keyTransactionID is the newest installed
-// one; until then our media goes out under a key they never had. Each waits for the key of the
-// roster that brought them, groupJoinKeyWait at most, whoever else joins or leaves. wait is
-// when the next one's time is up, 0: nobody waits.
-func (s *groupRelayAllocateState) HoldJoin(
-	endpoint *relayEndpoint,
-	transactionID, keyTransactionID uint32,
-	participantPIDs []uint32,
-	now time.Time,
-) (pids []uint32, wait time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.hasGroup || s.endpoint != endpoint.addresses[0] {
-		s.joining = nil
-		return participantPIDs, 0
-	}
-	joining := make(map[uint32]groupJoin)
-	for _, pid := range participantPIDs {
-		if !slices.Contains(s.pids, pid) {
-			join, known := s.joining[pid]
-			if !known {
-				join = groupJoin{since: now, transactionID: transactionID}
-			}
-			joining[pid] = join
-			left := groupJoinKeyWait - now.Sub(join.since)
-			if keyTransactionID < join.transactionID && left > 0 {
-				if wait == 0 || left < wait {
-					wait = left
-				}
-				continue
-			}
-		}
-		pids = append(pids, pid)
-	}
-	s.joining = joining
-	return pids, wait
 }
 
 func (s *groupRelayAllocateState) ApplyWithSubscriptions(
@@ -344,7 +284,7 @@ func (r *groupCallRelay) moveTarget(current *relayEndpoint) (*relayEndpoint, err
 var errGroupRelayLost = errors.New("meowcaller: lost the group call's relay")
 
 // allocateGroupRelay sends the allocate for a roster's relay at endpoint through send, if
-// that is news to the relay. Who waits for a key (HoldJoin) is not in it.
+// that is news to the relay.
 type allocateGroupRelay func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (sent bool, err error)
 
 // refreshGroupRelay brings the media in line with the relay the call's roster names. It
@@ -378,7 +318,7 @@ func (e *engine) refreshGroupRelay(
 			}
 		}
 		if next == nil {
-			again, err := allocate(link.Endpoint(), roster, link.Send)
+			again, err := allocate(link.Endpoint(), roster, link.SendFirst)
 			return sent || again, moved, err
 		}
 		if failure != nil && next.addresses[0] == failed {
