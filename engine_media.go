@@ -741,6 +741,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			log.Info().Msg("one other is left: one relay connection again")
 		}
 	}, log)
+	ch.log = log
+	uplink.ready = ch.ready
 	ch.onUplinkLost(uplink.lost)
 	defer uplink.stop()
 	audioReceivers.onArrival(func(pid uint32) {
@@ -749,6 +751,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		refreshRelay()
 	})
 	defer audioReceivers.onArrival(nil)
+	audioReceivers.onPacket(ch.heard)
+	defer audioReceivers.onPacket(nil)
 	allocateGroup := func(endpoint *relayEndpoint, roster *groupCallUpdate, send func([]byte) (int, error)) (bool, error) {
 		var tx [12]byte
 		if _, err := rand.Read(tx[:]); err != nil {
@@ -858,6 +862,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				}
 				if roster, follow := e.groupRelayRoster(callID); follow {
 					pids := connectedRemoteParticipantPIDs(*roster, audioReceivers.selfID)
+					ch.retain(pids)
 					if !elector.leaving || len(pids) < 2 { // else no relay to connect to; one other needs no uplink
 						uplink.roster(ctx, time.Now(), pids)
 					}
@@ -1047,7 +1052,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		{"audio", ssrc, txPipe}, {"video", videoSelfSsrc, txVideoPipe},
 	}}
 	overTheRelay := func() { // something of a member
-		if ch.memberPacket() {
+		if ch.fromHere() {
 			elector.packet(ch.Endpoint().relayName)
 		}
 	}

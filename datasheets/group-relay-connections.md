@@ -89,10 +89,16 @@ Inferred, not proven:
 So the code (`groupUplink`, `relayLink`):
 
 - keeps the connection that receives for as long as the call is at that relay. That is the
-  first one, unless the second alone brought something for the last 0.5 s. The second then takes
-  the first one's place, but not before a new allocate is due, another connection is opened, one
-  other is left, or the first one dies: nothing is changed in a call that goes well;
-- counts what arrives on either as the relay bringing something;
+  first one, unless every member that was heard is heard over the second: a member has gone over
+  to a connection after five authenticated packets in a row there, over 0.5 s. The second then
+  takes the first one's place, but not before a new allocate is due, another connection is
+  opened, one other is left, or the first one dies: nothing is changed in a call that goes well;
+- closes neither while members are heard over different connections, or one of them may just be
+  going over (`relayReceivers`), and looks again each second. Until that is clear no further
+  connection is opened, so who joins in that time may not get our media. An idle connection did
+  no harm for minutes in the probes; it was a changed roster with two open that did, so the new
+  allocate goes out on one of them only;
+- counts what arrives on either, authenticated or not, as the relay bringing something;
 - opens another for sending when a member joins and two or more others are connected, 1 s after
   the member's first packet, or 5 s after the roster without one. A member first heard after that
   gets another. The next such connection replaces the one before once it is up. Nothing tells us

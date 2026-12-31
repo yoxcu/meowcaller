@@ -2,6 +2,7 @@ package meowcaller
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -28,11 +29,12 @@ var (
 // them, and none changes that. It does forward what we send over a connection younger than
 // theirs. What it forwards to us mostly keeps coming over our first connection, once it went on
 // over the new one, and it stops for good when the connection it comes over is closed
-// (relayLink.settle). All of this is seen from
+// (relayReceivers). All of this is seen from
 // outside, in live calls; why the relay does so is not known.
 type groupUplink struct {
 	nudge   func() // has roster called again
 	connect func(context.Context) error
+	ready   func() bool // nil: always. A connection may be closed: another can follow it
 	drop    func()      // leaves one connection only, the one that receives
 	timer   *time.Timer // of the next member's time
 	log     zerolog.Logger
@@ -109,13 +111,19 @@ func (u *groupUplink) roster(ctx context.Context, now time.Time, pids []uint32) 
 		}
 		return
 	}
+	if u.ready != nil && !u.ready() {
+		return // called again within a second
+	}
 	u.connecting = true
 	changes, retry := u.changes, groupUplinkWait
 	go func() {
 		err := u.connect(ctx)
 		u.mu.Lock()
 		u.connecting = false
-		if err != nil {
+		undecided := errors.Is(err, errReceiverUndecided)
+		if undecided {
+			// tried again as soon as that is clear
+		} else if err != nil {
 			u.notBefore = time.Now().Add(retry)
 		} else if changes == u.changes {
 			for _, m := range reach {
@@ -124,7 +132,7 @@ func (u *groupUplink) roster(ctx context.Context, now time.Time, pids []uint32) 
 		}
 		u.mu.Unlock()
 		switch {
-		case ctx.Err() != nil:
+		case ctx.Err() != nil || undecided:
 			return
 		case err != nil:
 			u.log.Warn().Err(err).Msg("no new relay connection for our media, who joined last may not get it")
