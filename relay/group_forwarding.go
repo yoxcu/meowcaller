@@ -12,17 +12,9 @@ func UnwrapGroupForwardingPacket(data []byte) (payload []byte, wrapped, valid bo
 	if len(data) < 2 {
 		return nil, true, false
 	}
-	var headerBytes int
-	switch data[1] {
-	case 2:
-		headerBytes = 8
-	case 4:
-		headerBytes = 12
-	case 7:
-		headerBytes = 18
-	default:
-		return nil, true, false
-	}
+	// The second byte counts the 16-bit words that follow the first four bytes. The captures
+	// have 2, 4 and 7; live, for the first 3 s after joining a running call, there are others.
+	headerBytes := 4 + 2*int(data[1])
 	if len(data) < headerBytes+12 || data[headerBytes]>>6 != 2 {
 		return nil, true, false
 	}

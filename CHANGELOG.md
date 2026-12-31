@@ -46,6 +46,8 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   member went out with the roster, before that member was at the relay, and all repeats
   had its transaction ID. That this is why a second member at times got none of our
   media is a guess.
+- Group media in relay envelopes of any length is read. Only three lengths were known, and all
+  others were dropped: live, after joining a running call, everything for 3 s.
 - The relay is asked for a member who joins once the key for them is installed, or after
   a second. Before, it was asked at once to forward our media to them, which for some
   0.1 s was under a key they never had. Each waits for their own key only, whoever else

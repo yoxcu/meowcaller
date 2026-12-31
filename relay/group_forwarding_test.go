@@ -56,6 +56,23 @@ func TestUnwrapGroupForwardingPacketCaptureVectors(t *testing.T) {
 	}
 }
 
+// Any length the second byte gives is taken, as long as RTP or RTCP follows.
+func TestUnwrapGroupForwardingPacketLengths(t *testing.T) {
+	inner := []byte{0x90, 0x78, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0xaa}
+	for words := range 32 {
+		packet := append(append([]byte{0x09, byte(words)}, make([]byte, 2+2*words)...), inner...)
+		if got, wrapped, valid := UnwrapGroupForwardingPacket(packet); !wrapped || !valid || !bytes.Equal(got, inner) {
+			t.Errorf("%d words: got %x (wrapped %v, valid %v)", words, got, wrapped, valid)
+		}
+		if words > 0 {
+			packet[1]-- // the inner packet does not start there
+			if _, _, valid := UnwrapGroupForwardingPacket(packet); valid {
+				t.Errorf("%d words, one missing: accepted", words)
+			}
+		}
+	}
+}
+
 func TestUnwrapGroupForwardingPacketPassThrough(t *testing.T) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/4db38f0ea0645ac8449a105ffd9aa30c6e269689/diag/analysis/group-call-84987F9DE404B79ED999E6F254B0150A.md#L93-L100
 	packet := []byte{0x90, 0xe1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2}
