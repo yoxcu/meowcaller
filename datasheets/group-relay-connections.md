@@ -61,9 +61,16 @@ Observed, in calls of us and two others:
   it was the last one: in 9 cases of 11 another followed after 11 s at the latest, as an
   experiment, and in the other 2 the member left or the call ended before. The later one was not
   seen to change anything.
-- What the others send keeps arriving on our first connection only. The second got nothing but
-  the answers to its own allocates and pings.
-- Once the first connection is closed nothing arrives any more at that relay.
+- What the others send mostly keeps arriving on our first connection only. Where it was counted
+  per connection, in 5 calls, the second got nothing but the answers to its own allocates and
+  pings.
+- In one call it went on over the second connection from the moment that was up (1.6 s after the
+  second member came), at the full rate, and nothing came over the first. Nothing we did
+  differs from the calls where it stayed. The code took the relay for silent then and left it
+  2 s later. Nothing arrived over three connections to other relays and a new one to the
+  same relay. Joining the call again helped.
+- Once the connection that the others' media arrives on is closed, nothing arrives any more at
+  that relay.
 - A member left and came back while two connections were open, and the new allocates went out on
   both. What the others sent arrived for less than a second more, then nothing, before any
   connection was replaced; what we sent still reached them. Seen once. With the second closed
@@ -81,21 +88,25 @@ Inferred, not proven:
 
 So the code (`groupUplink`, `relayLink`):
 
-- keeps the first connection for as long as the call is at that relay, for receiving;
+- keeps the connection that receives for as long as the call is at that relay. That is the
+  first one, unless the second alone brought something for the last 0.5 s. The second then takes
+  the first one's place, but not before a new allocate is due, another connection is opened, one
+  other is left, or the first one dies: nothing is changed in a call that goes well;
+- counts what arrives on either as the relay bringing something;
 - opens another for sending when a member joins and two or more others are connected, 1 s after
   the member's first packet, or 5 s after the roster without one. A member first heard after that
   gets another. The next such connection replaces the one before once it is up. Nothing tells us
   if one failed: with two or more others in the call, no member reports on our streams;
-- sends a new allocate on the first connection only. The other repeats the one it was opened
+- sends a new allocate on the connection that receives only. The other repeats the one it was opened
   with until it is replaced; both get pings, and a binding request is answered where it came
   from;
 - opens a new sending connection at once when somebody leaves and two or more are left, and
-  closes it when one is left: the first connection reaches a single other, and whoever joins
+  closes it when one is left: one connection reaches a single other, and whoever joins
   next finds us as the first time;
 - sends over the first connection again if the other one dies, and opens a new one;
-- ends the media if the first one dies, as nothing replaces it.
+- ends the media if the one that receives dies, as nothing replaces it.
 
-Not tried live: a member who stays for longer than 12 s with no further connection made, more
+Not tried live: the second connection taking the first one's place, a member who stays for longer than 12 s with no further connection made, more
 than two others, a member first heard after 5 s, and the loss of either connection.
 
 ## A camera can change its stream

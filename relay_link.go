@@ -19,8 +19,9 @@ type relayChannel interface {
 }
 
 // relayLink is a media loop's connection to its relay: one channel, and in a group call at
-// times a second one that carries what we send (groupUplink says why). The first receives for
-// as long as the link is at that relay. A group call that moves to another relay replaces both
+// times a second one that carries what we send (groupUplink says why). The first receives, but
+// the relay can go on with the others' media on the second: settle then makes that the first
+// before either is closed, as the one that receives must not be. A group call that moves to another relay replaces both
 // underneath, while the senders and the receive loop keep going: what they hold per call
 // (SSRCs, sequence numbers, SRTP keys and counters) is not the channels'. While a move is under
 // way the first channel may die of itself; then the reader waits for the move's outcome and
@@ -38,6 +39,7 @@ type relayLink struct {
 	rx         chan relayPacket
 	done       chan struct{} // closed with the link
 	from       relayChannel  // of the packet Recv returned last; its caller's
+	first, up  time.Time     // the last packet of a member over ch and over uplink
 	uplinkLost func()        // runs, on any goroutine, when the uplink died; nil: nobody asks
 }
 
@@ -118,8 +120,8 @@ func (l *relayLink) KeepAlive(allocate, ping []byte) error {
 	return nil
 }
 
-// SendFirst sends packet on the first channel, or the one that replaced it meanwhile. That is
-// where a new allocate goes: one for a changed roster on two channels at once was followed, live,
+// SendFirst sends packet on the first channel, or the one that replaced it meanwhile. A new
+// allocate goes to one channel only: one for a changed roster on two at once was followed, live,
 // by nothing being received any more.
 func (l *relayLink) SendFirst(packet []byte) (int, error) {
 	for {
@@ -158,12 +160,48 @@ func (l *relayLink) Reply(packet []byte) (int, error) {
 	return len(packet), nil // its loss is not the link's
 }
 
-// fromFirst says that the packet Recv returned last came over the first channel, and that this
-// was not replaced since. It is for Recv's caller.
-func (l *relayLink) fromFirst() bool {
+// memberPacket notes that the packet Recv returned last is a member's. It reports whether it came
+// over the relay the link is at now, on either channel. It is for Recv's caller.
+func (l *relayLink) memberPacket() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.from == l.ch
+	switch l.from {
+	case l.ch:
+		l.first = time.Now()
+	case l.uplink: // never nil: a packet has a channel
+		l.up = time.Now()
+	default:
+		return false
+	}
+	return true
+}
+
+// receiveGap is how long the first channel brings nothing while the uplink does until the uplink
+// counts as the one that receives. In a call something comes every 20 ms.
+const receiveGap = 500 * time.Millisecond
+
+// settle makes the uplink the first and only channel if the others' media comes over it. It
+// returns the channel to close then, else nil. It runs only when the channels or the allocate
+// change anyway: a call that goes well is left alone. l.mu must be held.
+func (l *relayLink) settle() (idle relayChannel) {
+	if l.closed || l.uplink == nil || l.up.Sub(l.first) < receiveGap {
+		return nil
+	}
+	idle = l.ch
+	l.ch, l.uplink, l.allocate = l.uplink, nil, nil
+	l.first, l.up = l.up, time.Time{}
+	return idle
+}
+
+// Allocate sends the allocate for a changed roster, on the channel that receives.
+func (l *relayLink) Allocate(packet []byte) (int, error) {
+	l.mu.Lock()
+	idle := l.settle()
+	l.mu.Unlock()
+	if idle != nil {
+		_ = idle.Close()
+	}
+	return l.SendFirst(packet)
 }
 
 // afterFailure says what becomes of a packet that ch did not take, now being the channel for
@@ -203,7 +241,7 @@ func (l *relayLink) Recv(buf []byte) (int, error) {
 }
 
 // read passes on what ch receives until it dies or is replaced. The death of the first channel
-// is the link's, unless a move replaces it.
+// is the link's, unless a move replaces it or the uplink receives.
 func (l *relayLink) read(ch relayChannel) {
 	buf := make([]byte, 1500)
 	for {
@@ -225,7 +263,13 @@ func (l *relayLink) died(ch relayChannel, err error) {
 		return
 	}
 	l.mu.Lock()
+	if l.ch == ch {
+		l.settle()
+	}
 	moving := l.moving
+	if l.ch != ch {
+		moving = nil
+	}
 	l.mu.Unlock()
 	if moving != nil {
 		<-moving
@@ -268,6 +312,7 @@ func (l *relayLink) replace(ch relayChannel, endpoint *relayEndpoint) error {
 	}
 	old, uplink := l.ch, l.uplink
 	l.ch, l.uplink, l.allocate, l.endpoint = ch, nil, nil, endpoint
+	l.first, l.up = time.Time{}, time.Time{}
 	l.mu.Unlock()
 	go l.read(ch)
 	_ = old.Close()
@@ -278,7 +323,7 @@ func (l *relayLink) replace(ch relayChannel, endpoint *relayEndpoint) error {
 }
 
 // setUplink makes ch, connected to endpoint with allocate, carry what we send, and closes the
-// uplink it follows. If the link is closed, or at another endpoint by now, it closes ch instead and fails.
+// uplink it follows, or the first channel if that uplink receives. If the link is closed, or at another endpoint by now, it closes ch instead and fails.
 func (l *relayLink) setUplink(ch relayChannel, endpoint *relayEndpoint, allocate []byte) error {
 	l.mu.Lock()
 	if l.closed || l.endpoint != endpoint {
@@ -286,8 +331,11 @@ func (l *relayLink) setUplink(ch relayChannel, endpoint *relayEndpoint, allocate
 		_ = ch.Close()
 		return errRelayLinkClosed
 	}
-	old := l.uplink
-	l.uplink, l.allocate = ch, allocate
+	old := l.settle()
+	if old == nil {
+		old = l.uplink
+	}
+	l.uplink, l.allocate, l.up = ch, allocate, time.Time{}
 	l.mu.Unlock()
 	go l.read(ch)
 	if old != nil {
@@ -296,18 +344,21 @@ func (l *relayLink) setUplink(ch relayChannel, endpoint *relayEndpoint, allocate
 	return nil
 }
 
-// dropUplink takes our media back to the first channel, which is all there is then. It reports
-// whether there was an uplink.
+// dropUplink leaves only the channel that receives, also for our media. It reports whether there
+// were two.
 func (l *relayLink) dropUplink() bool {
 	l.mu.Lock()
-	uplink := l.uplink
-	if uplink == nil || l.closed {
+	if l.uplink == nil || l.closed {
 		l.mu.Unlock()
 		return false
 	}
-	l.uplink, l.allocate = nil, nil
+	idle := l.settle()
+	if idle == nil {
+		idle = l.uplink
+		l.uplink, l.allocate = nil, nil
+	}
 	l.mu.Unlock()
-	_ = uplink.Close()
+	_ = idle.Close()
 	return true
 }
 

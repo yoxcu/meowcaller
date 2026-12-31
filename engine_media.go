@@ -738,7 +738,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		return nil
 	}, func() {
 		if ch.dropUplink() {
-			log.Info().Msg("one other is left: our media goes over the first relay connection again")
+			log.Info().Msg("one other is left: one relay connection again")
 		}
 	}, log)
 	ch.onUplinkLost(uplink.lost)
@@ -1047,7 +1047,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		{"audio", ssrc, txPipe}, {"video", videoSelfSsrc, txVideoPipe},
 	}}
 	overTheRelay := func() { // something of a member
-		if ch.fromFirst() {
+		if ch.memberPacket() {
 			elector.packet(ch.Endpoint().relayName)
 		}
 	}

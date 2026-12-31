@@ -26,13 +26,14 @@ var (
 // With two or more others in a call, the relay does not forward our media to a member who
 // connected to it after we did: they see us as reconnecting. It accepts every allocate for
 // them, and none changes that. It does forward what we send over a connection younger than
-// theirs. What it forwards to us keeps coming over our first connection and stops for good when
-// that is closed, so the new one is for sending only (relayLink). All of this is seen from
+// theirs. What it forwards to us mostly keeps coming over our first connection, once it went on
+// over the new one, and it stops for good when the connection it comes over is closed
+// (relayLink.settle). All of this is seen from
 // outside, in live calls; why the relay does so is not known.
 type groupUplink struct {
 	nudge   func() // has roster called again
 	connect func(context.Context) error
-	drop    func()      // leaves the first connection only
+	drop    func()      // leaves one connection only, the one that receives
 	timer   *time.Timer // of the next member's time
 	log     zerolog.Logger
 
@@ -109,13 +110,13 @@ func (u *groupUplink) roster(ctx context.Context, now time.Time, pids []uint32) 
 		return
 	}
 	u.connecting = true
-	changes := u.changes
+	changes, retry := u.changes, groupUplinkWait
 	go func() {
 		err := u.connect(ctx)
 		u.mu.Lock()
 		u.connecting = false
 		if err != nil {
-			u.notBefore = time.Now().Add(groupUplinkWait)
+			u.notBefore = time.Now().Add(retry)
 		} else if changes == u.changes {
 			for _, m := range reach {
 				m.overUplink(now)

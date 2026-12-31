@@ -89,8 +89,11 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   without one, while the first one goes on receiving. Before, they did not see or hear us. Live,
   with two others, they do right away; that it lasts beyond 12 s is not proven live
   (`datasheets/group-relay-connections.md`).
-- That new connection is closed again when one other is left, and new allocates go out on the
-  first one only: both at once may end all we receive.
+- What the others send can go on over that new connection. The relay is then no longer left as
+  silent, which had ended all we receive, once, live, and the connection that receives is not the
+  one that is closed when members come or go. The latter is not tried live.
+- One of the two connections is closed again when one other is left, and new allocates go out on
+  the one that receives only: both at once may end all we receive.
 - Group media in relay envelopes of any length is read. Only three lengths were known, and all
   others were dropped: live, after joining a running call, everything for 3 s.
 - The relay is asked for a member as soon as the roster has them. It used to wait for the

@@ -388,7 +388,7 @@ func (e *engine) refreshGroupRelay(
 			}
 		}
 		if next == nil {
-			again, err := allocate(at, roster, link.SendFirst)
+			again, err := allocate(at, roster, link.Allocate)
 			return sent || again, moved, err
 		}
 		if failure != nil && next.addresses[0] == failed {
