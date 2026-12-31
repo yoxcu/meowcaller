@@ -127,6 +127,13 @@ func (c *Client) JoinGroupCall(ctx context.Context, callID string, creator types
 	return c.eng.joinGroupCall(ctx, callID, creator)
 }
 
+// CheckGroupCall asks the server whether the group call callID of creator still runs, without
+// going into it: nil if someone other than this account is connected, else JoinGroupCall's errors.
+func (c *Client) CheckGroupCall(ctx context.Context, callID string, creator types.JID) error {
+	_, err := c.eng.queryLobby(ctx, callID, creator)
+	return err
+}
+
 // GroupCallByID places an audio call to every remote member of a WhatsApp group.
 // The groupID may be a bare numeric ID or a canonical @g.us JID.
 func (c *Client) GroupCallByID(ctx context.Context, groupID string) (*Call, error) {
