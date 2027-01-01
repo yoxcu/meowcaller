@@ -22,13 +22,20 @@ const (
 	// fastRRInterval is the time between two fast RRs, as phones send them. In the same time
 	// the measurement forgets half of what it knows, once it has its first value.
 	fastRRInterval = time.Second
+	// capacityHold is how long after an overload we tell no more than what got through then. From
+	// there it is capacityRaise percent more every capacityRaiseEvery, as far as the measurement
+	// goes: some 80 s more from 300 kbit/s to capacityCeiling.
+	capacityHold       = 30 * time.Second
+	capacityRaise      = 10
+	capacityRaiseEvery = 5 * time.Second
 )
 
 // linkCapacity measures in a 1:1 call what the link carries of the peer's video, and says when
 // to tell the peer (rtp.FastRR). A sender puts the packets of one picture out in a burst; a
 // narrow point of the way that queues them spaces them by its speed. A limit that lets bursts
 // pass shows only once its queue builds: until then the value is too high, up to
-// capacityCeiling. See datasheets/fast-rr.md. The zero value is ready.
+// capacityCeiling. Once the link was overloaded, which is loss or less measured than what
+// arrives, the value rises slowly only: the peer would fill the link again. See datasheets/fast-rr.md. The zero value is ready.
 type linkCapacity struct {
 	log zerolog.Logger
 
@@ -36,6 +43,9 @@ type linkCapacity struct {
 	stream measuredStream
 	sentAt time.Time // the last fast RR, zero: none in this call
 	limit  string    // what kept it below capacityCeiling, "": nothing
+
+	allowed float64   // the most we tell since an overload, 0: there was none
+	raiseAt time.Time // when that may rise next
 }
 
 // measuredStream is the measurement of one stream of the peer, from its first packet or its
@@ -103,11 +113,28 @@ func (c *linkCapacity) fastRR(now time.Time) *rtp.FastRR {
 	if measured >= capacityCeiling {
 		capacity, limit = capacityCeiling, ""
 	}
+	overload := capacity < float64(s.received) && limit != ""
 	if s.lossy && float64(s.received) < capacity {
-		capacity, limit = float64(s.received), "loss"
+		capacity, limit, overload = float64(s.received), "loss", true
 	}
 	if capacity < 1 {
 		return nil
+	}
+	switch {
+	case overload:
+		if c.allowed == 0 || capacity < c.allowed {
+			c.allowed = capacity
+		}
+		c.raiseAt = now.Add(capacityHold)
+	case c.allowed > 0 && !now.Before(c.raiseAt):
+		c.allowed = min(c.allowed*(100+capacityRaise)/100, max(capacity, c.allowed))
+		c.raiseAt = now.Add(capacityRaiseEvery)
+		if c.allowed >= capacityCeiling {
+			c.allowed = 0
+		}
+	}
+	if c.allowed > 0 && c.allowed < capacity {
+		capacity, limit = c.allowed, "overload before"
 	}
 
 	line := func() *zerolog.Event {

@@ -7,6 +7,12 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/fast-rr — `implemented`
+
+- After an overload, which is loss or a measurement below what arrives, we tell the peer of a 1:1
+  call at most what got through for 30 s, and then 10 % more every 5 s. Before, the value was back
+  at the top within a second. Not tried live.
+
 ### engine/keyframe-requests — `implemented`
 
 - While a camera's key frame does not come, our requests for it thin out: 0.3, 0.6, 1.2, 2.4, 4.8

@@ -84,11 +84,32 @@ the speed of the line, so we tell 1500000, just as if it were fixed, and the pho
 measurement of gaps can see such a limit before its bucket is empty. A link that delivers in
 batches, as mobile networks and Wi-Fi can, is overrated less often.
 
+Seen live on 2027-01-01, with one phone, our camera on and WhatsApp's packets limited to 400 kbit/s
+on their way to us:
+
+| limit | told at first | picture |
+|---|---|---|
+| queues up to 50 packets (`tc netem`) | 348 kbit/s, no jump | 480x320 after 12 s, then stood still again and again |
+| bucket of 64 kB (`tc tbf`) | 1500 | 640x424 after 7 s, then mostly still for the rest of the call |
+
+In both the value then went up and down between 90 and 1500 kbit/s within seconds. So an overload
+now holds it: for 30 s at most what got through, then 10 % more every 5 s. Not tried live. It
+changes nothing about the first jump. **A bucket of 64 kB cannot be told from a fast link before
+the jump**: the phone's first 110 to 200 kbit/s stay below 400, so the bucket stays full and every
+packet passes at the speed of the line. The choice is between that overload on such links and
+giving up the jump on all of them: a lower ceiling aims lower (1.1 Mbit/s at 614 kbit/s, by the
+rule above) and still above 400; none below 1.03 Mbit/s leads to a jump at all.
+
+What came late was most of the damage. The relay repeats what is not acknowledged, whatever our
+side of the channel asks for: in the second call 606 of 1532 video packets came late, half of them by
+more than 24 s and up to 72 s, and 29 never; in the first, 545 of 2098, half by 0.5 s and up to 4.7 s. What is
+late by more than 100 ms is lost for the picture, but uses the link a second time.
+
 What remains is what follows the jump. Once a queue builds, the value falls: with the 590 kbit/s
 stream through a bucket of 8 kB at 300 kbit/s we would tell 1500, 1500, 746, 333 and 300 kbit/s,
 a second apart. If the limit drops packets instead, only the loss rule lowers it. The rest is the
-phone's own control, whose speed is not measured. When the queue is gone the value rises again,
-up to 1500000, which could repeat the overload.
+phone's own control, whose speed is not measured. When the queue is gone the measurement rises
+again; what we tell follows slowly (above).
 
 So before this is used outside of tests, try it live on a limit of 300 and of 500 kbit/s, each
 as a plain slow link and as a token bucket of 8 kB or more, and see how fast the phone slows down

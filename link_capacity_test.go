@@ -240,16 +240,18 @@ func TestLinkCapacityUnderLoss(t *testing.T) {
 	report(1, 50, 0)
 	want(0, "with loss and no receive rate yet")
 	report(1, 50, 9_000_000)
-	want(capacityCeiling, "with loss and more received than the ceiling")
-	report(1, 13, 400_000)
-	want(400_000, "with 5 % again")
+	want(200_000, "with loss and more received than the ceiling")
 	report(1, 0, 300_000)
-	want(capacityCeiling, "once a report is clean")
-	c.wantLines(2, `"why":"recovered"`)
+	want(200_000, "once a report is clean")
+	c.wantLines(1, `"why":"overload before"`)
+	c.wantLines(0, `"why":"recovered"`)
+
+	c.allowed = 0 // as if it had risen again
 	packets(2, 1, 28, 100_000)
 	want(capacityCeiling, "with two lost of a few packets")
 	packets(3, 1, 28, 100_000)
 	want(100_000, "with three")
+	c.allowed = 0
 
 	// The peer's camera was off: what was lost and measured before says nothing now.
 	c.now = c.now.Add(fastRRInterval)
@@ -259,6 +261,89 @@ func TestLinkCapacityUnderLoss(t *testing.T) {
 	c.wantAbout(500_000, "after 10 pairs since the silence")
 	packets(2, 1, 28, 100_000)
 	want(capacityCeiling, "with two lost since the silence")
+}
+
+// second has the peer send for one at a link of that many bit/s.
+func (c *capacityTest) second(link float64) {
+	for end := c.now.Add(time.Second); c.now.Before(end); {
+		c.pictures(1, at(link))
+	}
+}
+
+// As live on a limit of 400 kbit/s that lets bursts pass: the first value is the ceiling, as
+// nothing tells such a link from a fast one before its queue builds. From the first loss on,
+// what we tell stays at what got through, though the gaps look fast again, and then rises in
+// small steps; the next overload ends that.
+func TestLinkCapacityAfterAnOverload(t *testing.T) {
+	c := newCapacityTest(t)
+	lost := int32(0)
+	report := func(fraction uint8, received uint32) {
+		if fraction > 0 {
+			lost += 20
+		}
+		c.reported(&rtp.RtcpReceptionReport{Ssrc: 1, FractionLost: fraction, CumulativeLost: lost, ReceiveRateBps: received})
+	}
+	c.second(44e6)
+	if got := c.told(); got != capacityCeiling {
+		t.Fatalf("told %d at first", got)
+	}
+	report(151, 298_000)
+	c.second(700e3)
+	c.wantAbout(298_000, "with loss")
+
+	climb := func() (held int, top uint32) {
+		t.Helper()
+		last := c.told()
+		for s := range 200 {
+			report(0, 110_000)
+			c.second(10e6)
+			got := c.told()
+			if got < last || got > last+last*11/100 {
+				t.Fatalf("told %d after %d, %d s after the overload", got, last, s)
+			}
+			if got == last && held == s {
+				held++
+			}
+			if last = got; got == capacityCeiling {
+				t.Logf("back at the ceiling after %d s", s)
+				break
+			}
+		}
+		return held, last
+	}
+	c.second(10e6) // told has just been asked
+	if held, top := climb(); held < 25 || held > 31 || top != capacityCeiling {
+		t.Errorf("held for %d s, then up to %d", held, top)
+	}
+
+	report(60, 400_000)
+	c.second(10e6)
+	c.wantAbout(400_000, "with loss again")
+	report(0, 500_000)
+	for range 10 { // until the gaps before are forgotten
+		c.second(350e3) // less than arrives
+	}
+	c.wantAbout(350_000, "with a queue and no loss")
+	for range 20 {
+		report(0, 100_000)
+		c.second(10e6)
+		c.wantAbout(350_000, "while it holds")
+	}
+}
+
+// A dip of the measurement alone, with no loss and no more arriving, is no overload: the value
+// follows at once, or a good link would lose the jump.
+func TestLinkCapacityAfterADip(t *testing.T) {
+	c := newCapacityTest(t)
+	c.reported(&rtp.RtcpReceptionReport{Ssrc: 1, ReceiveRateBps: 130_000})
+	c.second(700e3)
+	c.wantAbout(700_000, "at first")
+	for range 5 {
+		c.second(40e6)
+	}
+	if got := c.told(); got != capacityCeiling {
+		t.Errorf("told %d after a dip", got)
+	}
 }
 
 func TestLinkCapacityIsToldOnceASecond(t *testing.T) {
