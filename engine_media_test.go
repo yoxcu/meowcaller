@@ -37,18 +37,18 @@ func TestVideoRtpDurationSamples(t *testing.T) {
 }
 
 func TestVideoPLIThrottleIsParticipantScoped(t *testing.T) {
-	lastSent := make(map[uint32]time.Time)
+	asks := &keyframeAsks{}
 	now := time.Unix(100, 0)
-	if !shouldSendVideoPLI(lastSent, 1, now) {
+	if !asks.ask(now, 1) {
 		t.Fatal("first PLI was throttled")
 	}
-	if shouldSendVideoPLI(lastSent, 1, now.Add(videoPLIInterval-time.Millisecond)) {
+	if asks.ask(now.Add(videoPLIInterval-time.Millisecond), 1) {
 		t.Fatal("repeated PLI inside interval was sent")
 	}
-	if !shouldSendVideoPLI(lastSent, 2, now.Add(time.Millisecond)) {
+	if !asks.ask(now.Add(time.Millisecond), 2) {
 		t.Fatal("another participant's first PLI was throttled")
 	}
-	if !shouldSendVideoPLI(lastSent, 1, now.Add(videoPLIInterval)) {
+	if !asks.ask(now.Add(videoPLIInterval), 1) {
 		t.Fatal("PLI at interval boundary remained throttled")
 	}
 }
@@ -68,39 +68,39 @@ func TestParticipantVideoFrameCarriesRTPTimestamp(t *testing.T) {
 
 func TestRequestPeerKeyframeIsConsumedByNextVideoPacket(t *testing.T) {
 	call := &Call{}
-	lastSent := make(map[uint32]time.Time)
+	asks := &keyframeAsks{}
 	now := time.Unix(100, 0)
-	if takeVideoPLI(call, false, lastSent, 1, now) {
+	if takeVideoPLI(call, false, asks, 1, now) {
 		t.Fatal("PLI sent without loss or request")
 	}
 	if err := call.RequestPeerKeyframe(); err != nil {
 		t.Fatalf("RequestPeerKeyframe: %v", err)
 	}
-	if !takeVideoPLI(call, false, lastSent, 1, now) {
+	if !takeVideoPLI(call, false, asks, 1, now) {
 		t.Fatal("requested PLI was not sent on the next packet")
 	}
-	if takeVideoPLI(call, false, lastSent, 1, now.Add(time.Second)) {
+	if takeVideoPLI(call, false, asks, 1, now.Add(time.Second)) {
 		t.Fatal("one request sent two PLIs")
 	}
 }
 
 func TestRequestPeerKeyframeInsideThrottleStaysPending(t *testing.T) {
 	call := &Call{}
-	lastSent := make(map[uint32]time.Time)
+	asks := &keyframeAsks{}
 	now := time.Unix(100, 0)
-	if !takeVideoPLI(call, true, lastSent, 1, now) {
+	if !takeVideoPLI(call, true, asks, 1, now) {
 		t.Fatal("loss PLI was not sent")
 	}
 	if err := call.RequestPeerKeyframe(); err != nil {
 		t.Fatalf("RequestPeerKeyframe: %v", err)
 	}
-	if takeVideoPLI(call, false, lastSent, 1, now.Add(videoPLIInterval/2)) {
+	if takeVideoPLI(call, false, asks, 1, now.Add(videoPLIInterval/2)) {
 		t.Fatal("request inside the throttle sent a PLI")
 	}
-	if !takeVideoPLI(call, false, lastSent, 1, now.Add(videoPLIInterval)) {
+	if !takeVideoPLI(call, false, asks, 1, now.Add(videoPLIInterval)) {
 		t.Fatal("request inside the throttle was lost")
 	}
-	if takeVideoPLI(call, false, lastSent, 1, now.Add(3*videoPLIInterval)) {
+	if takeVideoPLI(call, false, asks, 1, now.Add(3*videoPLIInterval)) {
 		t.Fatal("request stayed pending after its PLI went out")
 	}
 }
@@ -109,7 +109,7 @@ func TestRequestPeerKeyframeInsideThrottleStaysPending(t *testing.T) {
 // and two participants' requests are two.
 func TestRequestParticipantKeyframeReachesOnlyItsSender(t *testing.T) {
 	call := &Call{}
-	lastSent := make(map[uint32]time.Time)
+	asks := &keyframeAsks{}
 	now := time.Unix(100, 0)
 	for _, ssrc := range []uint32{2, 3} {
 		if err := call.RequestParticipantKeyframe(ssrc); err != nil {
@@ -119,7 +119,7 @@ func TestRequestParticipantKeyframeReachesOnlyItsSender(t *testing.T) {
 	var asked []uint32
 	for range 2 {
 		for _, ssrc := range []uint32{1, 2, 3} {
-			if takeVideoPLI(call, false, lastSent, ssrc, now) {
+			if takeVideoPLI(call, false, asks, ssrc, now) {
 				asked = append(asked, ssrc)
 			}
 		}
@@ -132,11 +132,11 @@ func TestRequestParticipantKeyframeReachesOnlyItsSender(t *testing.T) {
 	if err := call.RequestParticipantKeyframe(2); err != nil {
 		t.Fatalf("RequestParticipantKeyframe: %v", err)
 	}
-	last := lastSent[2]
-	if takeVideoPLI(call, false, lastSent, 2, last.Add(videoPLIInterval/2)) {
+	last := asks.streams[2].at
+	if takeVideoPLI(call, false, asks, 2, last.Add(videoPLIInterval/2)) {
 		t.Fatal("request inside the throttle sent a PLI")
 	}
-	if !takeVideoPLI(call, false, lastSent, 2, last.Add(videoPLIInterval)) {
+	if !takeVideoPLI(call, false, asks, 2, last.Add(videoPLIInterval)) {
 		t.Fatal("request inside the throttle was lost")
 	}
 	if err := (&Call{phase: CallPhaseEnded}).RequestParticipantKeyframe(1); err == nil {
@@ -149,7 +149,7 @@ func TestRequestPeerKeyframeFailsAfterCallEnded(t *testing.T) {
 	if err := call.RequestPeerKeyframe(); err == nil {
 		t.Fatal("RequestPeerKeyframe on an ended call returned nil")
 	}
-	if takeVideoPLI(call, false, make(map[uint32]time.Time), 1, time.Unix(100, 0)) {
+	if takeVideoPLI(call, false, &keyframeAsks{}, 1, time.Unix(100, 0)) {
 		t.Fatal("refused request still sent a PLI")
 	}
 }

@@ -762,7 +762,8 @@ func (c *Call) SetMediaPaused(paused bool) {
 func (c *Call) losesMedia() bool { return c != nil && c.mediaPaused.Load() }
 
 // RequestPeerKeyframe asks the peer for an IDR: the next inbound video packet sends a
-// PLI to its sender, throttled like the PLIs after RTP loss (one per 300 ms per SSRC). It
+// PLI to its sender, unless a key frame comes before. It is spaced like the PLIs after RTP
+// loss: 300 ms apart per SSRC, and each next one twice as long while no key frame comes. It
 // never blocks and fails only once the call has ended. Use it when a consumer of the
 // peer's video (a new viewer, a decoder that lost sync) needs a key frame sooner than the
 // sender's next periodic one.

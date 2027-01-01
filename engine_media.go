@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -667,7 +668,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}()
 	videoReceiveStates := make(map[*participantAudioReceiver]*videoReceiveState)
 	appDataReceivers := make(map[*participantAudioReceiver]*appDataReceiver)
-	lastVideoPLI := make(map[uint32]time.Time)
+	var asks keyframeAsks
 	var rosterGeneration uint64
 	hasRosterGeneration := false
 	var videoWirePacket, videoWireFrame uint64
@@ -802,6 +803,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			return
 		}
 		for _, r := range audioReceivers.silentCameras(now, videoCall) {
+			if !asks.ask(now, r.ssrc) {
+				continue // asked with their last packet, and too early for another
+			}
 			packet, err := videoRtcp.pictureLossIndication(r.ssrc)
 			if err == nil {
 				_, err = ch.Send(packet)
@@ -1073,7 +1077,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					continue
 				}
 				for _, stream := range state.cameras.streams {
-					delete(lastVideoPLI, stream.ssrc)
+					asks.forget(stream.ssrc)
 				}
 				delete(videoReceiveStates, receiver)
 			}
@@ -1285,11 +1289,17 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			if !use {
 				continue
 			}
+			if slices.ContainsFunc(units, func(u rtp.VideoAccessUnit) bool { return rtp.AUHasIDR(u.Data) }) {
+				asks.came(vh.Ssrc)
+				if call != nil {
+					call.keyframeRequested(vh.Ssrc)
+				}
+			}
 			if now := videoState.cameras.shown; shown != nil && now != shown {
 				log.Info().Uint32("pid", media.PID).Uint32("from", shown.ssrc).Uint32("ssrc", now.ssrc).
 					Msg("a camera goes on in another stream")
 			}
-			asked := takeVideoPLI(call, recoveryNeeded, lastVideoPLI, vh.Ssrc, time.Now())
+			asked := takeVideoPLI(call, recoveryNeeded, &asks, vh.Ssrc, time.Now())
 			if still, requests, report := videoState.wait.after(time.Now(), recoveryNeeded, asked); report {
 				log.Warn().Uint32("ssrc", vh.Ssrc).Uint32("pid", media.PID).Bool("over", !recoveryNeeded).
 					Float64("still_s", still.Seconds()).Int("key_requests", requests).
@@ -1755,30 +1765,18 @@ func participantVideoFrame(media unprotectedParticipantMedia, unit rtp.VideoAcce
 }
 
 // takeVideoPLI reports whether this video packet should send a PLI to its sender: as long as
-// a loss withholds the sender's pictures (one PLI can get lost as well), or when the application asked with Call.RequestPeerKeyframe or, for this
-// sender, Call.RequestParticipantKeyframe. The request is
-// cleared only when a PLI actually goes out, so one that meets the throttle stays pending
-// for the next packet instead of being lost.
-func takeVideoPLI(call *Call, recoveryNeeded bool, lastSent map[uint32]time.Time, mediaSSRC uint32, now time.Time) bool {
+// a loss withholds the sender's pictures (one PLI can get lost as well), or when the application
+// asked with Call.RequestPeerKeyframe or, for this sender, Call.RequestParticipantKeyframe, both
+// as often as keyframeAsks lets them. The request is cleared when a PLI goes out or a key frame
+// comes, so one that has to wait stays pending for the next packet instead of being lost.
+func takeVideoPLI(call *Call, recoveryNeeded bool, asks *keyframeAsks, mediaSSRC uint32, now time.Time) bool {
 	want := recoveryNeeded || (call != nil && call.keyframeWanted(mediaSSRC))
-	if !want || !shouldSendVideoPLI(lastSent, mediaSSRC, now) {
+	if !want || !asks.ask(now, mediaSSRC) {
 		return false
 	}
 	if call != nil {
 		call.keyframeRequested(mediaSSRC)
 	}
-	return true
-}
-
-func shouldSendVideoPLI(lastSent map[uint32]time.Time, mediaSSRC uint32, now time.Time) bool {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/e2e_srtp.rs#L34-L70
-	if lastSent == nil {
-		return false
-	}
-	if previous, ok := lastSent[mediaSSRC]; ok && now.Sub(previous) < videoPLIInterval {
-		return false
-	}
-	lastSent[mediaSSRC] = now
 	return true
 }
 

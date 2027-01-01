@@ -205,7 +205,7 @@ func (gt *groupVideoTest) shown() map[types.JID]int {
 }
 
 // A member's lost packet: their pictures stop until an IDR, and we ask them for it again and
-// again, as a request can get lost too. The other member's go on and are not asked.
+// again, each time after a longer wait, as a request can get lost too. The other member's go on and are not asked.
 func TestMemberKeyframeRequestIsRepeated(t *testing.T) {
 	gt := newGroupVideoTest(t)
 	gt.receive(gt.a.picture(97, true)...)
@@ -226,8 +226,8 @@ func TestMemberKeyframeRequestIsRepeated(t *testing.T) {
 			}
 		}
 	}
-	if n := asked[gt.a.ssrc]; n < 3 || n > 4 || asked[gt.b.ssrc] != 0 {
-		t.Errorf("in 1 s asked the damaged camera %d times and the other %d times, want about 3 and 0", n, asked[gt.b.ssrc])
+	if n := asked[gt.a.ssrc]; n < 2 || n > 3 || asked[gt.b.ssrc] != 0 {
+		t.Errorf("in 1 s asked the damaged camera %d times and the other %d times, want 2 or 3 and 0", n, asked[gt.b.ssrc])
 	}
 	if n := gt.shown(); n[gt.a.device] != 0 || n[gt.b.device] != 10 {
 		t.Errorf("%d and %d pictures after the loss, want 0 and 10", n[gt.a.device], n[gt.b.device])

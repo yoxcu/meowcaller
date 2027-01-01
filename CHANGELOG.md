@@ -7,6 +7,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/keyframe-requests — `implemented`
+
+- While a camera's key frame does not come, our requests for it thin out: 0.3, 0.6, 1.2, 2.4, 4.8
+  and then 5 s apart, per stream, instead of every 300 ms. Live on links limited to 400 kbit/s there
+  were 9 in 3 s and up to 61 in 30 s. The first request after a loss goes out at once, as before,
+  and a request the application made is answered by a key frame that comes meanwhile. Not tried
+  live; that it relieves a slow link is assumed.
+
 ### engine/fast-rr — `implemented`
 
 - 1:1 video calls: about once a second a video packet of ours tells the peer what the link
