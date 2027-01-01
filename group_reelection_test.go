@@ -175,6 +175,30 @@ func TestStayWhereSomebodyIsHeard(t *testing.T) {
 	}
 }
 
+// Seen live: 1.6 s after the second member came, the media of both went on over our new
+// connection. The relay was left as silent, and nothing of them came anywhere any more.
+func TestHeardOverTheUplink(t *testing.T) {
+	electionCall(t, func(et *electionTest) {
+		first, stop := et.begins(relayA, false)
+		et.changes(true, relayA, relayC, relayD)
+		stopB := et.talk(first, et.third())
+		time.Sleep(1200 * time.Millisecond)
+		uplink := et.up(relayA)
+		stop()
+		stopB()
+		for _, from := range []types.JID{et.member, et.third()} {
+			et.arrives(uplink, from)
+			for i, host := range []string{relayA, relayC, relayD} {
+				et.says(from, host, uint32(150+10*i))
+			}
+		}
+		time.Sleep(20 * time.Second)
+		et.undialed("they are heard over the uplink")
+		et.open(uplink, "heard over it")
+		et.logged("nothing of the others arrives", 0)
+	})
+}
+
 // The others leave the relay we are at, at once or some time after the roster: silence has us
 // follow to the one with the lowest sum of what was reported by then.
 func TestSilenceElects(t *testing.T) {

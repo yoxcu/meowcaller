@@ -104,6 +104,12 @@ func protectParticipantAudio(t *testing.T, callKey []byte, self, sender types.JI
 
 func protectRawParticipantAudio(t *testing.T, rawKey []byte, sender types.JID, payload []byte) ([]byte, uint32) {
 	t.Helper()
+	return protectRawParticipantAudioAt(t, rawKey, sender, 1, payload)
+}
+
+// protectRawParticipantAudioAt is the packet with the sequence number seq: a repeated one is dropped.
+func protectRawParticipantAudioAt(t *testing.T, rawKey []byte, sender types.JID, seq uint16, payload []byte) ([]byte, uint32) {
+	t.Helper()
 	participantID := rtp.FormatE2ESrtpParticipantID(sender.String())
 	ssrc, err := rtp.DeriveWasmParticipantSsrc("CID", participantID, 0)
 	if err != nil {
@@ -115,8 +121,8 @@ func protectRawParticipantAudio(t *testing.T, rawKey []byte, sender types.JID, p
 	}
 	header := rtp.RtpHeader{
 		PayloadType:    rtp.RtpPayloadTypeOpus,
-		SequenceNumber: 1,
-		Timestamp:      FrameSamples,
+		SequenceNumber: seq,
+		Timestamp:      uint32(seq) * FrameSamples,
 		Ssrc:           ssrc,
 	}
 	packet := rtp.EncodeRtpHeader(&header)

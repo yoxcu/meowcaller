@@ -89,6 +89,7 @@ type uplinkCall struct {
 	a, b, c   types.JID
 	keyframes chan struct{}
 	tx        uint32
+	seq       uint16 // receivesOver's
 }
 
 func newUplinkCall(t *testing.T) *uplinkCall {
@@ -289,6 +290,65 @@ func TestGroupUplinkDoesNotReplaceTheFirst(t *testing.T) {
 	uc.isClosed(uplink, "the uplink")
 }
 
+// receivesOver has members talk over ch for as long as an uplink takes to count as receiving.
+func (uc *uplinkCall) receivesOver(ch *fakeRelayChannel, members ...types.JID) {
+	uc.Helper()
+	for range 10 {
+		uc.seq++
+		for _, from := range members {
+			packet, _ := protectRawParticipantAudioAt(uc.T, iota32(), from, 1+uc.seq, []byte{1, 2, 3})
+			ch.toUs <- packet
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// [Seen live] The others' media goes on over the uplink, and nothing comes over the first
+// connection. That one is closed then when we change something, never the one that receives.
+func TestGroupUplinkReceives(t *testing.T) {
+	for name, change := range map[string]func(uc *uplinkCall, uplink *fakeRelayChannel){
+		"one left": func(uc *uplinkCall, uplink *fakeRelayChannel) {
+			uc.members(relayA, uc.a)
+			uc.isClosed(uc.first, "the idle connection")
+			uplink.allocateFor(uc.T, "token of "+relayA, 2)
+			uc.noDial("one left", 600*time.Millisecond)
+			if media, _ := uc.carries(uplink, 300*time.Millisecond); media == 0 {
+				uc.Error("no media over the connection that is left")
+			}
+		},
+		"a third": func(uc *uplinkCall, uplink *fakeRelayChannel) {
+			uc.members(relayA, uc.a, uc.b, uc.c)
+			uc.isClosed(uc.first, "the idle connection")
+			uplink.allocateFor(uc.T, "token of "+relayA, 2, 3, 4)
+			next := uc.opens(relayA, 2, 3, 4)
+			uc.first = uplink
+			uc.onlyFirstReceives(next, "a third member")
+		},
+		"the first dies": func(uc *uplinkCall, uplink *fakeRelayChannel) {
+			_ = uc.first.Close()
+			time.Sleep(300 * time.Millisecond)
+			if media, _ := uc.carries(uplink, 300*time.Millisecond); media == 0 {
+				uc.Error("no media over the connection that is left")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			uc := newUplinkCall(t)
+			uc.members(relayA, uc.a, uc.b)
+			packet, _ := protectRawParticipantAudio(t, iota32(), uc.b, []byte{1, 2, 3})
+			uc.first.toUs <- packet
+			uplink := uc.opens(relayA, 2, 3)
+			uc.receivesOver(uplink, uc.a, uc.b)
+			change(uc, uplink)
+			select {
+			case <-uplink.closed:
+				t.Error("the connection that receives was closed")
+			default:
+			}
+		})
+	}
+}
+
 // A 1:1 call that got rosters keeps its one connection.
 func TestDirectCallHasNoUplink(t *testing.T) {
 	uc := newUplinkCall(t)
@@ -311,5 +371,54 @@ func TestOpenUplinkOnAClosedLink(t *testing.T) {
 	<-ch.closed
 	if _, err := link.Recv(nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("Recv says %v", err)
+	}
+}
+
+// Neither a packet nobody authenticates nor the first one of a newcomer, over the uplink after a
+// pause, has the first connection closed, which the others are heard over.
+func TestGroupUplinkStray(t *testing.T) {
+	for name, tc := range map[string]struct {
+		packet     func(uc *uplinkCall) []byte
+		keepUplink bool
+	}{
+		"not authenticated": {func(uc *uplinkCall) []byte {
+			return append([]byte{0x80, 120}, make([]byte, 38)...)
+		}, false},
+		"of a member": {func(uc *uplinkCall) []byte {
+			uc.seq++
+			packet, _ := protectRawParticipantAudioAt(uc.T, iota32(), uc.a, 1+uc.seq, []byte{1, 2, 3})
+			return packet
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			uc := newUplinkCall(t)
+			uc.members(relayA, uc.a, uc.b)
+			packet, _ := protectRawParticipantAudio(t, iota32(), uc.b, []byte{1, 2, 3})
+			uc.first.toUs <- packet
+			uplink := uc.opens(relayA, 2, 3)
+			uc.receivesOver(uc.first, uc.a, uc.b)
+			time.Sleep(600 * time.Millisecond) // all muted
+			uplink.toUs <- tc.packet(uc)
+			time.Sleep(300 * time.Millisecond)
+			uc.members(relayA, uc.a)
+			if !tc.keepUplink {
+				uc.isClosed(uplink, "the uplink")
+			}
+			time.Sleep(300 * time.Millisecond)
+			for what, ch := range map[string]*fakeRelayChannel{"first": uc.first, "uplink": uplink} {
+				select {
+				case <-ch.closed:
+					if what == "first" || tc.keepUplink {
+						t.Errorf("the %s connection was closed", what)
+					}
+				default:
+				}
+			}
+			if !tc.keepUplink {
+				return
+			}
+			uc.receivesOver(uc.first, uc.a) // now it is clear, and closed at the next tick
+			uc.isClosed(uplink, "the uplink")
+		})
 	}
 }

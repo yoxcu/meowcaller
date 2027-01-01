@@ -148,6 +148,7 @@ type participantReceiveRegistry struct {
 	carriedUnread    sync.Once
 	audience         func()           // onAudience's; nil: none
 	arrival          func(pid uint32) // onArrival's; nil: none
+	packet           func(pid uint32) // onPacket's
 }
 
 func newParticipantReceiveRegistry(
@@ -708,6 +709,14 @@ func (r *participantReceiveRegistry) onArrival(arrived func(pid uint32)) {
 	r.mu.Unlock()
 }
 
+// onPacket makes packet run at each authenticated packet of a member with a PID, nil: no more. It
+// is called under the registry's lock.
+func (r *participantReceiveRegistry) onPacket(packet func(pid uint32)) {
+	r.mu.Lock()
+	r.packet = packet
+	r.mu.Unlock()
+}
+
 // awaitAll has onArrival's function run again at the next packet of everybody.
 func (r *participantReceiveRegistry) awaitAll() {
 	r.mu.Lock()
@@ -733,6 +742,9 @@ func (r *participantReceiveRegistry) packetCounts() map[uint32]uint64 {
 // heardLocked is told of each authenticated packet of receiver.
 func (r *participantReceiveRegistry) heardLocked(receiver *participantAudioReceiver) {
 	receiver.packets.Add(1)
+	if r.packet != nil && receiver.hasPID {
+		r.packet(receiver.pid)
+	}
 	if receiver.awaited.CompareAndSwap(true, false) && r.arrival != nil {
 		r.arrival(receiver.pid)
 	}
