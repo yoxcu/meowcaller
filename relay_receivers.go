@@ -1,121 +1,36 @@
 package meowcaller
 
-import (
-	"slices"
-	"time"
-)
+import "time"
 
 // Of a call with two relay connections, the one that the others' media arrives on must not be
 // closed: nothing arrives at that relay any more then. The relay mostly stays with the first,
-// but it can go on over the other one, so it is the packets that tell.
+// but it can go on over the other one, with everybody's media at once, so it is the packets that
+// tell, whoever they are from.
 
-// A member's media counts as gone over to a connection after this many packets in a row, over
-// this time. Fewer can be strays.
+// The others' media counts as gone over to a connection once this many packets in a row came
+// there, over this time. Fewer can be strays. A member who sends little, seen live with 2 packets
+// a second at the least, is heard on the other connection within it if they did not go over.
 const (
-	receiveRun        = 500 * time.Millisecond
+	receiveRun        = 2 * time.Second
 	receiveRunPackets = 5
 )
 
-// relayReceiver says which of the two connections the others' media arrives on.
-type relayReceiver uint8
-
-const (
-	receiverFirst  relayReceiver = iota // also while nobody was heard
-	receiverUplink                      // of every member that was heard
-	receiverUndecided
-)
-
-// relayReceivers follows on which connection each member's authenticated packets arrive.
-type relayReceivers map[uint32]*memberReceiver // by PID
-
-type memberReceiver struct {
-	ch       relayChannel // where their media arrives; nil: not known yet
-	last     time.Time    // their last packet there
-	next     relayChannel // where it may have gone over to; nil: nowhere
-	since    time.Time    // the first and
-	nextLast time.Time    // the last of
-	packets  int          // the packets in a row there
+// relayReceiver follows which of two connections the members' authenticated packets arrive on.
+// Silence changes nothing, nor does who leaves.
+type relayReceiver struct {
+	ch      relayChannel // where the last packet came
+	since   time.Time    // the first and
+	packets int          // the number of the packets in a row there
+	settled bool         // it is ch that receives
 }
 
-// packet takes a packet of the member pid that arrived over ch, first being the first connection.
-func (r relayReceivers) packet(now time.Time, pid uint32, ch, first relayChannel) {
-	m := r[pid]
-	if m == nil {
-		m = &memberReceiver{}
-		r[pid] = m
+// packet takes a packet of a member that arrived over ch.
+func (r *relayReceiver) packet(now time.Time, ch relayChannel) {
+	if ch != r.ch {
+		*r = relayReceiver{ch: ch, since: now}
 	}
-	if m.ch == nil && ch == first {
-		m.ch = ch
+	r.packets++
+	if r.packets >= receiveRunPackets && now.Sub(r.since) >= receiveRun {
+		r.settled = true
 	}
-	if ch == m.ch {
-		m.last, m.next, m.packets = now, nil, 0
-		return
-	}
-	if ch != m.next {
-		m.next, m.since, m.packets = ch, now, 0
-	}
-	m.nextLast = now
-	if m.packets++; m.packets >= receiveRunPackets && now.Sub(m.since) >= receiveRun {
-		*m = memberReceiver{ch: ch, last: now}
-	}
-}
-
-// retain forgets who is not connected any more.
-func (r relayReceivers) retain(pids []uint32) {
-	for pid := range r {
-		if !slices.Contains(pids, pid) {
-			delete(r, pid)
-		}
-	}
-}
-
-// closed forgets what arrived over ch.
-func (r relayReceivers) closed(ch relayChannel) {
-	for pid, m := range r {
-		if m.next == ch {
-			m.next, m.packets = nil, 0
-		}
-		if m.ch == ch {
-			m.ch = nil
-		}
-		if m.ch == nil && m.next == nil {
-			delete(r, pid)
-		}
-	}
-}
-
-// receiver is receiverUndecided while members are split over the connections, or one of them may
-// be going over.
-func (r relayReceivers) receiver(uplink relayChannel) relayReceiver {
-	var onFirst, onUplink bool
-	for _, m := range r {
-		switch {
-		case m.next != nil:
-			return receiverUndecided
-		case m.ch == uplink:
-			onUplink = true
-		default:
-			onFirst = true
-		}
-	}
-	switch {
-	case onFirst && onUplink:
-		return receiverUndecided
-	case onUplink:
-		return receiverUplink
-	}
-	return receiverFirst
-}
-
-// lastOn is when the last packet arrived over ch, zero for never.
-func (r relayReceivers) lastOn(ch relayChannel) (last time.Time) {
-	for _, m := range r {
-		if m.ch == ch && m.last.After(last) {
-			last = m.last
-		}
-		if m.next == ch && m.nextLast.After(last) {
-			last = m.nextLast
-		}
-	}
-	return last
 }

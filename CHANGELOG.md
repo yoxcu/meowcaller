@@ -105,8 +105,9 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   (`datasheets/group-relay-connections.md`).
 - What the others send can go on over that new connection. The relay is then no longer left as
   silent, which had ended all we receive, once, live, and the connection that receives is not the
-  one that is closed when members come or go. While it is not clear which one that is, neither is
-  closed. The choice is not tried live.
+  one that is closed when members come or go. It is the one with the last
+  packets in a row, over 2 s, whoever sent them; until that is clear, neither is closed. If it
+  dies, the media ends, also if it is the new one. The choice is not tried live.
 - One of the two connections is closed again when one other is left, and new allocates go out on
   the one that receives only: both at once may end all we receive.
 - Group media in relay envelopes of any length is read. Only three lengths were known, and all

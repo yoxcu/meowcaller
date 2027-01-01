@@ -27,7 +27,7 @@ type relayChannel interface {
 // times a second one that carries what we send (groupUplink says why). The first receives, but
 // the relay can go on with the others' media on the second, which then takes the first one's
 // place: the one that receives is never closed, and neither while that is not clear
-// (relayReceivers). A group call that moves to another relay replaces both underneath, while the
+// (relayReceiver). A group call that moves to another relay replaces both underneath, while the
 // senders and the receive loop keep going: what they hold per call (SSRCs, sequence numbers,
 // SRTP keys and counters) is not the channels'. While a move is under way the first channel may
 // die of itself; then the reader waits for the move's outcome and packets are dropped, as the
@@ -45,7 +45,7 @@ type relayLink struct {
 	rx         chan relayPacket
 	done       chan struct{} // closed with the link
 	from       relayChannel  // of the packet Recv returned last; its caller's
-	receivers  relayReceivers
+	receiver   relayReceiver // of the two channels; unused while there is one
 	postponed  bool // a close, as the receiver is not clear; logged
 	log        zerolog.Logger
 	uplinkLost func() // runs, on any goroutine, when the uplink died; nil: nobody asks
@@ -58,7 +58,7 @@ type relayPacket struct {
 }
 
 func newRelayLink(ch relayChannel, endpoint *relayEndpoint) *relayLink {
-	l := &relayLink{ch: ch, endpoint: endpoint, rx: make(chan relayPacket, 64), done: make(chan struct{}), receivers: relayReceivers{}}
+	l := &relayLink{ch: ch, endpoint: endpoint, rx: make(chan relayPacket, 64), done: make(chan struct{})}
 	if ch != nil {
 		go l.read(ch)
 	}
@@ -181,68 +181,59 @@ func (l *relayLink) isHere(ch relayChannel) bool {
 	return ch == l.ch || l.uplink != nil && ch == l.uplink
 }
 
-// heard says that the packet Recv returned last is one of the member pid, authenticated. It is
-// for Recv's caller.
-func (l *relayLink) heard(pid uint32) {
+// heard says that the packet Recv returned last is one of a member, authenticated. It is for
+// Recv's caller.
+func (l *relayLink) heard() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.isHere(l.from) {
-		l.receivers.packet(time.Now(), pid, l.from, l.ch)
+	if l.uplink != nil && l.isHere(l.from) {
+		l.receiver.packet(time.Now(), l.from)
 	}
-}
-
-// retain says who is connected.
-func (l *relayLink) retain(pids []uint32) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.receivers.retain(pids)
 }
 
 // ready says that one of the two channels, if there are two, could be closed now.
 func (l *relayLink) ready() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.uplink == nil || l.decide() != receiverUndecided
+	return l.decide() != nil
 }
 
-// decide is the receiver, and logs once that a channel stays open for want of one. l.mu must be
-// held, and there must be an uplink.
-func (l *relayLink) decide() relayReceiver {
-	receiver := l.receivers.receiver(l.uplink)
-	if receiver == receiverUndecided && !l.postponed {
-		l.ages(l.log.Info()).Msg("which relay connection receives is not clear yet, closing neither")
+// decide is the channel that receives, nil while that is not clear; it logs once that both stay
+// open then. l.mu must be held.
+func (l *relayLink) decide() relayChannel {
+	switch {
+	case l.uplink == nil:
+		return l.ch
+	case l.receiver.settled:
+		l.postponed = false
+		return l.receiver.ch
+	case !l.postponed:
+		l.postponed = true
+		l.run(l.log.Info()).Msg("which relay connection receives is not clear yet, closing neither and opening no other")
 	}
-	l.postponed = receiver == receiverUndecided
-	return receiver
+	return nil
 }
 
-// ages adds how long ago something of a member came over each channel; -1: never. l.mu must be
-// held.
-func (l *relayLink) ages(ev *zerolog.Event) *zerolog.Event {
-	age := func(ch relayChannel) int64 {
-		if last := l.receivers.lastOn(ch); !last.IsZero() {
-			return time.Since(last).Milliseconds()
-		}
-		return -1
-	}
-	return ev.Int64("first_ms", age(l.ch)).Int64("uplink_ms", age(l.uplink))
+// run adds what the receiver is judged by. l.mu must be held.
+func (l *relayLink) run(ev *zerolog.Event) *zerolog.Event {
+	return ev.Bool("over_uplink", l.receiver.ch == l.uplink).Int("packets", l.receiver.packets).
+		Int64("for_ms", time.Since(l.receiver.since).Milliseconds())
 }
 
 // takeOver makes the uplink the first and only channel, and returns the one to close. l.mu must
 // be held.
 func (l *relayLink) takeOver(why string) (idle relayChannel) {
-	l.ages(l.log.Info().Str("why", why)).Msg("the others' media arrives over our new relay connection, closing the first")
+	l.run(l.log.Info().Str("why", why)).Msg("the others' media arrives over our new relay connection, closing the first")
 	idle = l.ch
 	l.ch, l.uplink, l.allocate = l.uplink, nil, nil
-	l.receivers.closed(idle)
 	return idle
 }
 
-// replaceDead has the uplink take over from ch, the first channel, which died, if something of a
-// member came over the uplink.
+// replaceDead has the uplink take over from ch, the first channel, which died, if the last
+// packet of a member came over the uplink.
 func (l *relayLink) replaceDead(ch relayChannel) bool {
 	l.mu.Lock()
-	if l.closed || l.ch != ch || l.uplink == nil || l.receivers.lastOn(l.uplink).IsZero() {
+	if l.closed || l.ch != ch || l.uplink == nil || l.receiver.ch != l.uplink {
 		l.mu.Unlock()
 		return false
 	}
@@ -258,7 +249,7 @@ func (l *relayLink) replaceDead(ch relayChannel) bool {
 func (l *relayLink) Allocate(packet []byte) (int, error) {
 	var idle relayChannel
 	l.mu.Lock()
-	if !l.closed && l.uplink != nil && l.decide() == receiverUplink {
+	if !l.closed && l.uplink != nil && l.decide() == l.uplink {
 		idle = l.takeOver("new allocate")
 	}
 	l.mu.Unlock()
@@ -370,7 +361,6 @@ func (l *relayLink) replace(ch relayChannel, endpoint *relayEndpoint) error {
 	}
 	old, uplink := l.ch, l.uplink
 	l.ch, l.uplink, l.allocate, l.endpoint = ch, nil, nil, endpoint
-	clear(l.receivers)
 	l.mu.Unlock()
 	go l.read(ch)
 	_ = old.Close()
@@ -380,27 +370,40 @@ func (l *relayLink) replace(ch relayChannel, endpoint *relayEndpoint) error {
 	return nil
 }
 
-// setUplink makes ch, connected to endpoint with allocate, carry what we send, and closes the
-// uplink it follows, or the first channel if that uplink receives. If the link is closed, or at another endpoint by now, it closes ch instead and fails.
-func (l *relayLink) setUplink(ch relayChannel, endpoint *relayEndpoint, allocate []byte) error {
+// setUplink makes ch, connected to endpoint, carry what we send once begin has sent allocate and
+// a ping on it, and closes the uplink it follows, or the first channel if that uplink receives.
+// It closes ch instead and fails if begin does, if the link is closed or at another endpoint by
+// now, or if the receiver is not clear. That last is asked before begin only: with an allocate,
+// the relay may go on over ch at once, and it must not be closed any more.
+func (l *relayLink) setUplink(ch relayChannel, endpoint *relayEndpoint, allocate []byte, begin func() error) (err error) {
+	defer func() {
+		if err != nil {
+			_ = ch.Close()
+		}
+	}()
+	l.mu.Lock()
+	gone, receiver := l.closed || l.endpoint != endpoint, l.decide()
+	l.mu.Unlock()
+	switch {
+	case gone:
+		return errRelayLinkClosed
+	case receiver == nil:
+		return errReceiverUndecided
+	}
+	if err = begin(); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	if l.closed || l.endpoint != endpoint {
 		l.mu.Unlock()
-		_ = ch.Close()
 		return errRelayLinkClosed
 	}
 	old := l.uplink
-	if old != nil {
-		switch l.decide() {
-		case receiverUndecided:
-			l.mu.Unlock()
-			_ = ch.Close()
-			return errReceiverUndecided
-		case receiverUplink:
-			old = l.takeOver("another connection")
-		}
+	if old != nil && old == receiver {
+		old = l.takeOver("another connection")
 	}
 	l.uplink, l.allocate, l.postponed = ch, allocate, false
+	l.receiver = relayReceiver{ch: l.ch, since: time.Now(), settled: true}
 	l.mu.Unlock()
 	go l.read(ch)
 	if old != nil {
@@ -419,10 +422,10 @@ func (l *relayLink) dropUplink() bool {
 	}
 	idle := l.uplink
 	switch l.decide() {
-	case receiverUndecided:
+	case nil:
 		l.mu.Unlock()
 		return false
-	case receiverUplink:
+	case l.uplink:
 		idle = l.takeOver("one other is left")
 	default:
 		l.uplink, l.allocate = nil, nil
@@ -432,16 +435,22 @@ func (l *relayLink) dropUplink() bool {
 	return true
 }
 
-// loseUplink takes our media back to the first channel if ch is the uplink. It reports whether
-// it was.
+// loseUplink takes our media back to the first channel if ch is the uplink, which died. It
+// reports whether it did: if the uplink receives, nothing comes over the first any more, and the
+// loss is that of a first channel.
 func (l *relayLink) loseUplink(ch relayChannel) bool {
 	l.mu.Lock()
 	if l.uplink == nil || l.uplink != ch || l.closed {
 		l.mu.Unlock()
 		return false
 	}
+	if l.receiver.settled && l.receiver.ch == ch {
+		idle := l.takeOver("it died")
+		l.mu.Unlock()
+		_ = idle.Close()
+		return false
+	}
 	l.uplink, l.allocate = nil, nil
-	l.receivers.closed(ch)
 	lost := l.uplinkLost
 	l.mu.Unlock()
 	_ = ch.Close()
