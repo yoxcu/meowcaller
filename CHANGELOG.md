@@ -36,6 +36,12 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   Firefox can stop its camera until its window has the focus; presumably no request changes that.
   Not in 1:1 calls.
 
+### engine/group-uplink — `implemented`
+
+- When the first member to join leaves and a later one is left, they go on getting our media: its
+  connection stays open. Before, it was closed whoever was left, and they saw us reconnecting.
+  Not tried live since.
+
 ### api/group-join — `implemented`
 
 - Joining or answering a group call with two or more others connected, its relay is elected: the

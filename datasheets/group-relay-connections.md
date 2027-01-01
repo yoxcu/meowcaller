@@ -114,8 +114,9 @@ So the code (`groupUplink`, `relayLink`):
   with until it is replaced; both get pings, and a binding request is answered where it came
   from;
 - opens a new sending connection at once when somebody leaves and two or more are left, and
-  closes it when one is left: one connection reaches a single other, and whoever joins
-  next finds us as the first time;
+  closes it when one is left who gets our media over the first connection, as the first to join
+  does. It stays open for one who joined after another: closing it, live, left them without our
+  media, and they went on sending `transport` stanzas until they ended the call 30 s later;
 - never closes a new connection once an allocate went out on it, for want of a clear receiver:
   the relay may go on over it at once;
 - sends over the first connection again if the other one dies, and opens a new one;
