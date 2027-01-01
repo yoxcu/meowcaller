@@ -49,7 +49,7 @@ func TestGroupUplinkTiming(t *testing.T) {
 			{30, "", []uint32{3, 2}, 0, wait}, {30 + wait, "", []uint32{3, 2}, 1, 0}},
 		"moved": {{0, "", []uint32{2, 3}, 0, 0}, {10, "moved", nil, 0, 0}, {10, "", []uint32{2, 3}, 0, wait}, {10 + wait, "", []uint32{2, 3}, 2, 0}},
 	} {
-		u := newGroupUplink(func() {}, nil, nil, zerolog.Nop())
+		u := newGroupUplink(func() {}, nil, nil, nil, zerolog.Nop())
 		for i, st := range steps {
 			now := start.Add(time.Duration(st.ms) * time.Millisecond)
 			switch st.do {
@@ -293,7 +293,7 @@ func TestGroupUplinkDoesNotReplaceTheFirst(t *testing.T) {
 // receivesOver has members talk over ch for as long as an uplink takes to count as receiving.
 func (uc *uplinkCall) receivesOver(ch *fakeRelayChannel, members ...types.JID) {
 	uc.Helper()
-	for range 10 {
+	for range 24 {
 		uc.seq++
 		for _, from := range members {
 			packet, _ := protectRawParticipantAudioAt(uc.T, iota32(), from, 1+uc.seq, []byte{1, 2, 3})
@@ -304,7 +304,8 @@ func (uc *uplinkCall) receivesOver(ch *fakeRelayChannel, members ...types.JID) {
 }
 
 // [Seen live] The others' media goes on over the uplink, and nothing comes over the first
-// connection. That one is closed then when we change something, never the one that receives.
+// connection. That one is closed then when we change something, never the one that receives. Who
+// is muted since does not count as still heard over the first, also when who was heard leaves.
 func TestGroupUplinkReceives(t *testing.T) {
 	for name, change := range map[string]func(uc *uplinkCall, uplink *fakeRelayChannel){
 		"one left": func(uc *uplinkCall, uplink *fakeRelayChannel) {
@@ -324,6 +325,11 @@ func TestGroupUplinkReceives(t *testing.T) {
 			uc.first = uplink
 			uc.onlyFirstReceives(next, "a third member")
 		},
+		"it dies": func(uc *uplinkCall, uplink *fakeRelayChannel) {
+			_ = uplink.Close() // as by the relay
+			uc.endsWith("media_lost")
+			uc.isClosed(uc.first, "the idle connection")
+		},
 		"the first dies": func(uc *uplinkCall, uplink *fakeRelayChannel) {
 			_ = uc.first.Close()
 			time.Sleep(300 * time.Millisecond)
@@ -335,11 +341,16 @@ func TestGroupUplinkReceives(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			uc := newUplinkCall(t)
 			uc.members(relayA, uc.a, uc.b)
-			packet, _ := protectRawParticipantAudio(t, iota32(), uc.b, []byte{1, 2, 3})
-			uc.first.toUs <- packet
+			for _, from := range []types.JID{uc.a, uc.b} {
+				packet, _ := protectRawParticipantAudio(t, iota32(), from, []byte{1, 2, 3})
+				uc.first.toUs <- packet
+			}
 			uplink := uc.opens(relayA, 2, 3)
-			uc.receivesOver(uplink, uc.a, uc.b)
+			uc.receivesOver(uplink, uc.b)
 			change(uc, uplink)
+			if name == "it dies" {
+				return
+			}
 			select {
 			case <-uplink.closed:
 				t.Error("the connection that receives was closed")
@@ -365,7 +376,7 @@ func TestOpenUplinkOnAClosedLink(t *testing.T) {
 	link := newRelayLink(newFakeRelayChannel(), &relayEndpoint{})
 	link.close(context.Canceled)
 	ch := newFakeRelayChannel()
-	if err := link.setUplink(ch, link.Endpoint(), nil); err == nil {
+	if err := link.setUplink(ch, link.Endpoint(), nil, nil); err == nil {
 		t.Error("a closed link takes an uplink")
 	}
 	<-ch.closed
