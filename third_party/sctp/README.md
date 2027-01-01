@@ -1,6 +1,6 @@
-# pion/sctp v1.9.4, with one change
+# pion/sctp v1.11.1, with one change
 
-A copy of [pion/sctp](https://github.com/pion/sctp) v1.9.4 (MIT, see `LICENSE`), without its
+A copy of [pion/sctp](https://github.com/pion/sctp) v1.11.1 (MIT, see `LICENSE`), without its
 examples. The change, in `association.go`: a FORWARD TSN goes out for a SACK at most every 100 ms.
 
 Before, every SACK brought one on a stream without retransmissions, as WhatsApp's relay channel is,

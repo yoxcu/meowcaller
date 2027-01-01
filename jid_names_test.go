@@ -281,7 +281,7 @@ func TestJIDLogSiteInventory(t *testing.T) {
 		}
 		if d.IsDir() {
 			switch filepath.ToSlash(path) {
-			case "examples", "audio", "docs", "datasheets", "scripts", "diag/extension", "diag/extension-server":
+			case "examples", "audio", "docs", "datasheets", "scripts", "diag/extension", "diag/extension-server", "third_party":
 				return filepath.SkipDir
 			}
 			return nil

@@ -9,7 +9,7 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ### relay/forward-tsn — `implemented`
 
-- `third_party/sctp`: pion/sctp v1.9.4 with FORWARD TSNs for SACKs at most every 100 ms. Before, the
+- `third_party/sctp`: pion/sctp v1.11.1 with FORWARD TSNs for SACKs at most every 100 ms. Before, the
   relay answered each with a SACK and each SACK brought the next one (pion/sctp#505): live, some 400
   packets/s of 65 bytes, nearly all of a link of 400 kbit/s, long after the overload that began it.
   In a simulation of that link: 450 before, 50 now, and the link is free again after the overload.

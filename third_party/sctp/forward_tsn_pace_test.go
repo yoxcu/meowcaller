@@ -29,7 +29,8 @@ func TestForwardTSNIsPaced(t *testing.T) {
 		p := &packet{}
 		if p.unmarshal(true, raw) == nil {
 			for _, c := range p.chunks {
-				if _, ok := c.(*chunkForwardTSN); ok {
+				switch c.(type) {
+				case *chunkForwardTSN, *chunkIForwardTSN:
 					forwards.Add(1)
 				}
 			}

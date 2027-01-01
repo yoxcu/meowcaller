@@ -70,12 +70,68 @@ var (
 
 const (
 	receiveMTU            uint32 = 8192 // MTU for inbound packet (from DTLS)
-	initialMTU            uint32 = 1228 // initial MTU for outgoing packets (to DTLS)
+	initialMTU            uint32 = 1191 // initial MTU for outgoing packets (to DTLS)
 	initialRecvBufSize    uint32 = 1024 * 1024
-	commonHeaderSize      uint32 = 12
-	dataChunkHeaderSize   uint32 = 16
+	commonHeaderSize      uint32 = packetHeaderSize
+	dataChunkHeaderSize   uint32 = chunkHeaderSize + payloadDataHeaderSize
+	iDataChunkHeaderSize  uint32 = chunkHeaderSize + iDataHeaderSize
 	defaultMaxMessageSize uint32 = 65536
 )
+
+func payloadDataChunkHeaderSize(useInterleaving bool) uint32 {
+	if useInterleaving {
+		return iDataChunkHeaderSize
+	}
+
+	return dataChunkHeaderSize
+}
+
+func maxPayloadSizeForMTU(mtu uint32, useInterleaving bool) uint32 {
+	headerSize := commonHeaderSize + payloadDataChunkHeaderSize(useInterleaving)
+	if mtu <= headerSize {
+		return 0
+	}
+
+	payloadSize := mtu - headerSize
+
+	return payloadSize - payloadSize%paddingMultiple
+}
+
+func validateMTU(mtu uint32) error {
+	if mtu == 0 {
+		return errZeroMTUOption
+	}
+	if maxPayloadSizeForMTU(mtu, true) == 0 {
+		return errMTUTooSmallOption
+	}
+
+	return nil
+}
+
+// PartialReliabilityMode indicates the negotiated partial reliability mode.
+type PartialReliabilityMode int
+
+// PartialReliabilityMode values.
+const (
+	PartialReliabilityModeNone PartialReliabilityMode = iota
+	PartialReliabilityModeForwardTSN
+	PartialReliabilityModeIForwardTSN
+)
+
+// AssociationMetadata describes negotiated association capabilities.
+type AssociationMetadata struct {
+	// MessageInterleavingEnabled indicates whether RFC 8260 user message interleaving was negotiated.
+	MessageInterleavingEnabled bool `json:"messageInterleavingEnabled"`
+
+	// PartialReliabilityMode indicates which FORWARD-TSN variant is active.
+	PartialReliabilityMode PartialReliabilityMode `json:"partialReliabilityMode"`
+
+	// ZeroChecksumSendingEnabled indicates whether outgoing packets use zero checksum.
+	ZeroChecksumSendingEnabled bool `json:"zeroChecksumSendingEnabled"`
+
+	// ZeroChecksumReceivingEnabled indicates whether incoming packets may use zero checksum.
+	ZeroChecksumReceivingEnabled bool `json:"zeroChecksumReceivingEnabled"`
+}
 
 // association state enums.
 const (
@@ -192,7 +248,9 @@ type Association struct {
 
 	lock sync.RWMutex
 
-	netConn net.Conn
+	netConn          net.Conn
+	netConnCloseOnce sync.Once
+	netConnCloseErr  error
 
 	peerVerificationTag    uint32
 	myVerificationTag      uint32
@@ -208,6 +266,7 @@ type Association struct {
 	willSendShutdown         bool
 	willSendShutdownAck      bool
 	willSendShutdownComplete bool
+	shutdownCompletePending  bool
 
 	willSendAbort      bool
 	willSendAbortCause errorCause
@@ -235,21 +294,28 @@ type Association struct {
 	cumulativeTSNAckPoint   uint32
 	advancedPeerTSNAckPoint uint32
 	useForwardTSN           bool
+	useIForwardTSN          bool
+	useInterleaving         bool
+	localInterleaving       bool
+	peerInterleaving        bool
+	peerForwardTSN          bool
+	peerIForwardTSN         bool
 	sendZeroChecksum        bool
 	recvZeroChecksum        bool
 
 	// Congestion control parameters
-	maxReceiveBufferSize uint32
-	maxMessageSize       uint32
-	cwnd                 uint32 // my congestion window size
-	rwnd                 uint32 // calculated peer's receiver windows size
-	ssthresh             uint32 // slow start threshold
-	partialBytesAcked    uint32
-	inFastRecovery       bool
-	fastRecoverExitPoint uint32
-	minCwnd              uint32 // Minimum congestion window
-	fastRtxWnd           uint32 // Send window for fast retransmit
-	cwndCAStep           uint32 // Step of congestion window increase at Congestion Avoidance
+	maxReceiveBufferSize      uint32
+	maxMessageSize            uint32
+	maxReassemblyQueueEntries uint32
+	cwnd                      uint32 // my congestion window size
+	rwnd                      uint32 // calculated peer's receiver windows size
+	ssthresh                  uint32 // slow start threshold
+	partialBytesAcked         uint32
+	inFastRecovery            bool
+	fastRecoverExitPoint      uint32
+	minCwnd                   uint32 // Minimum congestion window
+	fastRtxWnd                uint32 // Send window for fast retransmit
+	cwndCAStep                uint32 // Step of congestion window increase at Congestion Avoidance
 
 	// RTX & Ack timer
 	rtoMgr     *rtoManager
@@ -334,10 +400,9 @@ type snapConfig struct {
 // Config collects the arguments to createAssociation construction into
 // a single structure.
 type Config struct {
-	LoggerFactory logging.LoggerFactory
-	Name          string
-	NetConn       net.Conn
-
+	LoggerFactory      logging.LoggerFactory
+	Name               string
+	NetConn            net.Conn
 	BlockWrite         bool
 	EnableZeroChecksum bool
 	MTU                uint32
@@ -357,8 +422,17 @@ type Config struct {
 	// RACK config options
 	rack rackSettings
 
+	// User message interleaving config options
+	interleaving *interleavingSettings
+
+	// Reassembly queue config options
+	maxReassemblyQueueEntries uint32
+
 	// SNAP/sctp-init
 	snapConfig *snapConfig
+
+	enableInterleaving    bool
+	enableInterleavingSet bool
 }
 
 // Server accepts a SCTP stream over a conn.
@@ -417,7 +491,9 @@ func createSNAPAssociation(config *Config) (*Association, error) {
 		return nil, err
 	}
 	assoc := createAssociationFromConfigWithTsn(config, local.initialTSN)
-	assoc.initWithOutOfBandTokens(local, remote)
+	if err = assoc.initWithOutOfBandTokens(local, remote); err != nil {
+		return nil, err
+	}
 
 	return assoc, nil
 }
@@ -468,6 +544,15 @@ func (c *Config) applyDefaults() {
 	if c.MTU == 0 {
 		c.MTU = initialMTU
 	}
+	if !c.enableInterleavingSet {
+		c.enableInterleaving = true
+	}
+	if c.interleaving == nil {
+		c.interleaving = &interleavingSettings{}
+	}
+	if c.interleaving.newStreamScheduler == nil {
+		setWeightedFairQueueingStreamScheduler(c.interleaving)
+	}
 }
 
 func createServerAssociation(opts ...ServerOption) (*Association, error) {
@@ -503,6 +588,9 @@ func (c Config) applyServer(cfg *Config) error { //nolint:dupl,cyclop
 	cfg.EnableZeroChecksum = c.EnableZeroChecksum
 
 	if c.MTU != 0 {
+		if err := validateMTU(c.MTU); err != nil {
+			return err
+		}
 		cfg.MTU = c.MTU
 	}
 	if c.MaxReceiveBufferSize != 0 {
@@ -510,6 +598,9 @@ func (c Config) applyServer(cfg *Config) error { //nolint:dupl,cyclop
 	}
 	if c.MaxMessageSize != 0 {
 		cfg.MaxMessageSize = c.MaxMessageSize
+	}
+	if c.maxReassemblyQueueEntries != 0 {
+		cfg.maxReassemblyQueueEntries = c.maxReassemblyQueueEntries
 	}
 	if c.RTOMax != 0 {
 		cfg.RTOMax = c.RTOMax
@@ -525,6 +616,11 @@ func (c Config) applyServer(cfg *Config) error { //nolint:dupl,cyclop
 	}
 
 	cfg.rack = c.rack
+	cfg.interleaving = cloneInterleavingSettings(c.interleaving)
+	if c.enableInterleavingSet {
+		cfg.enableInterleaving = c.enableInterleaving
+		cfg.enableInterleavingSet = true
+	}
 
 	return nil
 }
@@ -573,7 +669,7 @@ func (a *Association) initClient() {
 	init.numInboundStreams = a.myMaxNumInboundStreams
 	init.initiateTag = a.myVerificationTag
 	init.advertisedReceiverWindowCredit = a.maxReceiveBufferSize
-	setSupportedExtensions(&init.chunkInitCommon)
+	setSupportedExtensions(&init.chunkInitCommon, a.localInterleaving)
 
 	if a.recvZeroChecksum {
 		init.params = append(init.params, &paramZeroChecksumAcceptable{edmid: dtlsErrorDetectionMethod})
@@ -611,6 +707,9 @@ func (c Config) applyClient(cfg *Config) error { //nolint:dupl,cyclop
 	cfg.EnableZeroChecksum = c.EnableZeroChecksum
 
 	if c.MTU != 0 {
+		if err := validateMTU(c.MTU); err != nil {
+			return err
+		}
 		cfg.MTU = c.MTU
 	}
 	if c.MaxReceiveBufferSize != 0 {
@@ -618,6 +717,9 @@ func (c Config) applyClient(cfg *Config) error { //nolint:dupl,cyclop
 	}
 	if c.MaxMessageSize != 0 {
 		cfg.MaxMessageSize = c.MaxMessageSize
+	}
+	if c.maxReassemblyQueueEntries != 0 {
+		cfg.maxReassemblyQueueEntries = c.maxReassemblyQueueEntries
 	}
 	if c.RTOMax != 0 {
 		cfg.RTOMax = c.RTOMax
@@ -633,6 +735,11 @@ func (c Config) applyClient(cfg *Config) error { //nolint:dupl,cyclop
 	}
 
 	cfg.rack = c.rack
+	cfg.interleaving = cloneInterleavingSettings(c.interleaving)
+	if c.enableInterleavingSet {
+		cfg.enableInterleaving = c.enableInterleaving
+		cfg.enableInterleavingSet = true
+	}
 
 	cfg.snapConfig = c.snapConfig
 
@@ -662,6 +769,12 @@ func buildClientConfig(opts ...ClientOption) (*Config, error) {
 }
 
 func createAssociationFromConfig(cfg *Config) (*Association, error) {
+	if cfg.MTU != 0 {
+		if err := validateMTU(cfg.MTU); err != nil {
+			return nil, err
+		}
+	}
+
 	tsn := globalMathRandomGenerator.Uint32()
 
 	return createAssociationFromConfigWithTsn(cfg, tsn), nil
@@ -684,24 +797,30 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 	}
 
 	rtoMax := cfg.RTOMax
+	interleaving := cfg.interleaving
+	if interleaving == nil {
+		interleaving = &interleavingSettings{}
+		setWeightedFairQueueingStreamScheduler(interleaving)
+	}
 
 	assoc := &Association{
-		netConn:              cfg.NetConn,
-		maxReceiveBufferSize: maxReceiveBufferSize,
-		maxMessageSize:       maxMessageSize,
-		minCwnd:              cfg.MinCwnd,
-		fastRtxWnd:           cfg.FastRtxWnd,
-		cwndCAStep:           cfg.CwndCAStep,
+		netConn:                   cfg.NetConn,
+		maxReceiveBufferSize:      maxReceiveBufferSize,
+		maxMessageSize:            maxMessageSize,
+		maxReassemblyQueueEntries: cfg.maxReassemblyQueueEntries,
+		minCwnd:                   cfg.MinCwnd,
+		fastRtxWnd:                cfg.FastRtxWnd,
+		cwndCAStep:                cfg.CwndCAStep,
 
 		myMaxNumOutboundStreams: math.MaxUint16,
 		myMaxNumInboundStreams:  math.MaxUint16,
 
 		payloadQueue:            newReceivePayloadQueue(getMaxTSNOffset(maxReceiveBufferSize)),
 		inflightQueue:           newPayloadQueue(),
-		pendingQueue:            newPendingQueue(),
+		pendingQueue:            newPendingQueue(interleaving.newStreamScheduler),
 		controlQueue:            newControlQueue(),
 		mtu:                     mtu,
-		maxPayloadSize:          mtu - (commonHeaderSize + dataChunkHeaderSize),
+		maxPayloadSize:          maxPayloadSizeForMTU(mtu, false),
 		myVerificationTag:       generateInitiateTag(),
 		initialTSN:              tsn,
 		myNextTSN:               tsn,
@@ -720,6 +839,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		cumulativeTSNAckPoint:   tsn - 1,
 		advancedPeerTSNAckPoint: tsn - 1,
 		recvZeroChecksum:        cfg.EnableZeroChecksum,
+		localInterleaving:       cfg.enableInterleaving,
 		silentError:             ErrSilentlyDiscard,
 		stats:                   &associationStats{},
 		log:                     cfg.LoggerFactory.NewLogger("sctp"),
@@ -769,7 +889,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 	return assoc
 }
 
-func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *chunkInit) {
+func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *chunkInit) error {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
@@ -783,27 +903,59 @@ func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *
 	a.peerVerificationTag = remoteInit.initiateTag
 	a.sourcePort = defaultSCTPSrcDstPort
 	a.destinationPort = defaultSCTPSrcDstPort
-	for _, param := range remoteInit.params {
-		switch v := param.(type) { // nolint:gocritic
-		case *paramSupportedExtensions:
-			for _, t := range v.ChunkTypes {
-				if t == ctForwardTSN {
-					a.log.Debugf("[%s] use ForwardTSN (on init)", a.name)
-					a.useForwardTSN = true
-				}
-			}
-		case *paramZeroChecksumAcceptable:
-			a.sendZeroChecksum = v.edmid == dtlsErrorDetectionMethod
-		}
-	}
 
-	if !a.useForwardTSN {
-		a.log.Warnf("[%s] not using ForwardTSN (on init)", a.name)
-	}
+	localExtensions := getSupportedExtensions(localInit.params)
+	a.localInterleaving = localExtensions.interleaving
+	a.setPeerSupportedExtensions(getSupportedExtensions(remoteInit.params))
+	a.setSendZeroChecksum(remoteInit.params)
 
 	a.ssthresh = a.RWND()
 
+	if err := a.establish("init"); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (a *Association) setPeerSupportedExtensions(extensions supportedExtensions) {
+	a.peerForwardTSN = extensions.forwardTSN
+	a.peerInterleaving = extensions.interleaving
+	a.peerIForwardTSN = extensions.iForwardTSN
+}
+
+func (a *Association) setSendZeroChecksum(params []param) {
+	for _, param := range params {
+		if zeroChecksum, ok := param.(*paramZeroChecksumAcceptable); ok {
+			a.sendZeroChecksum = zeroChecksum.edmid == dtlsErrorDetectionMethod
+		}
+	}
+}
+
+func (a *Association) logNegotiatedExtensions(stage string) {
+	switch {
+	case a.useInterleaving:
+		a.log.Debugf("[%s] use interleaving (on %s)", a.name, stage)
+		if !a.useIForwardTSN {
+			a.log.Warnf("[%s] not using I-ForwardTSN (on %s)", a.name, stage)
+		}
+	case a.useForwardTSN:
+		a.log.Debugf("[%s] use ForwardTSN (on %s)", a.name, stage)
+	default:
+		a.log.Warnf("[%s] not using ForwardTSN (on %s)", a.name, stage)
+	}
+}
+
+// establish finalizes negotiated options and transitions the association to ESTABLISHED.
+// The caller should hold the lock.
+func (a *Association) establish(stage string) error {
+	if err := a.updateInterleavingState(); err != nil {
+		return err
+	}
+	a.logNegotiatedExtensions(stage)
 	a.setState(established)
+
+	return nil
 }
 
 // caller must hold a.lock.
@@ -854,24 +1006,27 @@ func (a *Association) sendCookieEcho() error {
 func (a *Association) Shutdown(ctx context.Context) error {
 	a.log.Debugf("[%s] closing association..", a.name)
 
+	a.lock.Lock()
+
 	state := a.getState()
 
 	if state != established {
+		a.lock.Unlock()
+
 		return fmt.Errorf("%w: shutdown %s", ErrShutdownNonEstablished, a.name)
 	}
 
 	// Attempt a graceful shutdown.
 	a.setState(shutdownPending)
+	a.unblockPendingWrites()
 
-	a.lock.Lock()
-
-	if a.inflightQueue.size() == 0 {
+	if !a.hasPendingOrInflightData() {
 		// No more outstanding, send shutdown.
 		a.willSendShutdown = true
-		a.awakeWriteLoop()
 		a.setState(shutdownSent)
 	}
 
+	a.awakeWriteLoop()
 	a.lock.Unlock()
 
 	select {
@@ -909,7 +1064,7 @@ func (a *Association) close() error {
 
 	a.setState(closed)
 
-	err := a.netConn.Close()
+	err := a.closeNetConn()
 
 	a.closeAllTimers()
 
@@ -917,6 +1072,14 @@ func (a *Association) close() error {
 	a.closeWriteLoopOnce.Do(func() { close(a.closeWriteLoopCh) })
 
 	return err
+}
+
+func (a *Association) closeNetConn() error {
+	a.netConnCloseOnce.Do(func() {
+		a.netConnCloseErr = a.netConn.Close()
+	})
+
+	return a.netConnCloseErr
 }
 
 // Abort sends the abort packet with user initiated abort and immediately
@@ -984,6 +1147,7 @@ func (a *Association) readLoop() {
 		for _, s := range a.streams {
 			a.unregisterStream(s, closeErr)
 		}
+		a.unblockPendingWrites()
 		a.lock.Unlock()
 		close(a.acceptCh)
 		close(a.readLoopCloseCh)
@@ -1043,6 +1207,10 @@ loop:
 				}
 				a.log.Debugf("[%s] writeLoop ended", a.name)
 
+				// A write failure may be one-sided, leaving readLoop blocked in
+				// Read. Close the transport so association teardown can finish.
+				_ = a.closeNetConn()
+
 				break loop
 			}
 			atomic.AddUint64(&a.bytesSent, uint64(len(raw)))
@@ -1096,6 +1264,18 @@ func (a *Association) notifyBlockWritable() {
 	case a.writeNotify <- struct{}{}:
 	default:
 	}
+}
+
+// unblockPendingWrites wakes all goroutines waiting on the blocked write.
+// Note: the caller should hold the association lock.
+func (a *Association) unblockPendingWrites() {
+	if !a.blockWrite {
+		return
+	}
+
+	a.writePending = false
+	close(a.writeNotify)
+	a.writeNotify = make(chan struct{}, 1)
 }
 
 // unregisterStream un-registers a stream from the association
@@ -1177,6 +1357,27 @@ func (a *Association) gatherDataPacketsToRetransmit(rawPackets [][]byte, budgetU
 }
 
 // The caller should hold the lock.
+func (a *Association) gatherOutboundReconfigPackets(rawPackets [][]byte) [][]byte {
+	if !a.willRetransmitReconfig {
+		return rawPackets
+	}
+
+	a.willRetransmitReconfig = false
+	a.log.Debugf("[%s] retransmit %d RECONFIG chunk(s)", a.name, len(a.reconfigs))
+	for _, c := range a.reconfigs {
+		p := a.createPacket([]chunk{c})
+		raw, err := a.marshalPacket(p)
+		if err != nil {
+			a.log.Warnf("[%s] failed to serialize a RECONFIG packet to be retransmitted", a.name)
+		} else {
+			rawPackets = append(rawPackets, raw)
+		}
+	}
+
+	return rawPackets
+}
+
+// The caller should hold the lock.
 //
 //nolint:cyclop
 func (a *Association) gatherOutboundDataAndReconfigPackets(
@@ -1206,19 +1407,7 @@ func (a *Association) gatherOutboundDataAndReconfigPackets(
 	}
 
 	if len(sisToReset) > 0 || a.willRetransmitReconfig { //nolint:nestif
-		if a.willRetransmitReconfig {
-			a.willRetransmitReconfig = false
-			a.log.Debugf("[%s] retransmit %d RECONFIG chunk(s)", a.name, len(a.reconfigs))
-			for _, c := range a.reconfigs {
-				p := a.createPacket([]chunk{c})
-				raw, err := a.marshalPacket(p)
-				if err != nil {
-					a.log.Warnf("[%s] failed to serialize a RECONFIG packet to be retransmitted", a.name)
-				} else {
-					rawPackets = append(rawPackets, raw)
-				}
-			}
-		}
+		rawPackets = a.gatherOutboundReconfigPackets(rawPackets)
 
 		if len(sisToReset) > 0 {
 			rsn := a.generateNextRSN()
@@ -1286,9 +1475,17 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 			continue
 		}
 
-		// include padding for sizing.
-		chunkBytes := int(dataChunkHeaderSize) + len(chunkPayload.userData)
-		chunkBytes += getPadding(chunkBytes)
+		// RFC 4960 Sec 7.2.4 Fast Retransmit on Gap Reports
+		//  3)  Determine how many of the earliest (i.e., lowest TSN) DATA chunks
+		//      marked for retransmission will fit into a single packet, subject
+		//      to constraint of the path MTU of the destination transport
+		//      address to which the packet is being sent.  Call this value K.
+		//      Retransmit those K DATA chunks in a single packet.  When a Fast
+		//      Retransmit is being performed, the sender SHOULD ignore the value
+		//      of cwnd and SHOULD NOT delay retransmission for this single
+		//		packet.
+
+		chunkBytes := chunkPayload.chunkSizeInPacket()
 
 		// fast retransmit window cap
 		if fastRetransWnd < fastRetransSize+chunkBytes {
@@ -1384,10 +1581,18 @@ func (a *Association) gatherOutboundSackPackets(rawPackets [][]byte) [][]byte {
 
 // The caller should hold the lock.
 func (a *Association) gatherOutboundForwardTSNPackets(rawPackets [][]byte) [][]byte {
-	if a.willSendForwardTSN {
+	if a.willSendForwardTSN { //nolint:nestif
 		a.willSendForwardTSN = false
 		if sna32GT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
-			fwdtsn := a.createForwardTSN()
+			var fwdtsn chunk
+			if a.useIForwardTSN {
+				fwdtsn = a.createIForwardTSN()
+			} else if a.useForwardTSN {
+				fwdtsn = a.createForwardTSN()
+			}
+			if fwdtsn == nil {
+				return rawPackets
+			}
 			raw, err := a.marshalPacket(a.createPacket([]chunk{fwdtsn}))
 			if err != nil {
 				a.log.Warnf("[%s] failed to serialize a Forward TSN packet", a.name)
@@ -1404,22 +1609,23 @@ func (a *Association) gatherOutboundShutdownPackets(rawPackets [][]byte) ([][]by
 	ok := true
 
 	switch {
-	case a.willSendShutdown:
+	case a.willSendShutdownComplete:
+		a.willSendShutdownComplete = false
+		a.willSendShutdownAck = false
 		a.willSendShutdown = false
 
-		shutdown := &chunkShutdown{
-			cumulativeTSNAck: a.cumulativeTSNAckPoint,
-		}
+		shutdownComplete := &chunkShutdownComplete{}
 
-		raw, err := a.marshalPacket(a.createPacket([]chunk{shutdown}))
+		raw, err := a.marshalPacket(a.createPacket([]chunk{shutdownComplete}))
 		if err != nil {
-			a.log.Warnf("[%s] failed to serialize a Shutdown packet", a.name)
+			a.log.Warnf("[%s] failed to serialize a ShutdownComplete packet", a.name)
 		} else {
-			a.t2Shutdown.start(a.rtoMgr.getRTO())
 			rawPackets = append(rawPackets, raw)
+			ok = false
 		}
 	case a.willSendShutdownAck:
 		a.willSendShutdownAck = false
+		a.willSendShutdown = false
 
 		shutdownAck := &chunkShutdownAck{}
 
@@ -1430,17 +1636,19 @@ func (a *Association) gatherOutboundShutdownPackets(rawPackets [][]byte) ([][]by
 			a.t2Shutdown.start(a.rtoMgr.getRTO())
 			rawPackets = append(rawPackets, raw)
 		}
-	case a.willSendShutdownComplete:
-		a.willSendShutdownComplete = false
+	case a.willSendShutdown:
+		a.willSendShutdown = false
 
-		shutdownComplete := &chunkShutdownComplete{}
+		shutdown := &chunkShutdown{
+			cumulativeTSNAck: a.peerLastTSN(),
+		}
 
-		raw, err := a.marshalPacket(a.createPacket([]chunk{shutdownComplete}))
+		raw, err := a.marshalPacket(a.createPacket([]chunk{shutdown}))
 		if err != nil {
-			a.log.Warnf("[%s] failed to serialize a ShutdownComplete packet", a.name)
+			a.log.Warnf("[%s] failed to serialize a Shutdown packet", a.name)
 		} else {
+			a.t2Shutdown.start(a.rtoMgr.getRTO())
 			rawPackets = append(rawPackets, raw)
-			ok = false
 		}
 	}
 
@@ -1464,12 +1672,9 @@ func (a *Association) gatherAbortPacket() ([]byte, error) {
 	return raw, err
 }
 
-// gatherOutbound gathers outgoing packets. The returned bool value set to
-// false means the association should be closed down after the final send.
-func (a *Association) gatherOutbound() ([][]byte, bool) {
-	a.lock.Lock()
-	defer a.lock.Unlock()
-
+// The caller should hold the lock. The final bool reports whether the
+// returned packets terminate the association and suppress all other output.
+func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 	if a.willSendAbort {
 		pkt, err := a.gatherAbortPacket()
 		if err != nil {
@@ -1479,13 +1684,51 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 			// (even though it failed) to avoid unnecessary delays.
 			a.abortSentOnce.Do(func() { close(a.abortSentCh) })
 
-			return nil, false
+			return nil, false, true
 		}
 
-		return [][]byte{pkt}, false
+		return [][]byte{pkt}, false, true
 	}
 
-	rawPackets := [][]byte{}
+	// Once SHUTDOWN ACK has been received, SHUTDOWN COMPLETE is the only
+	// protocol response left to send. Do not let queued control or DATA
+	// traffic delay the terminal response.
+	if a.willSendShutdownComplete {
+		rawPackets, ok := a.gatherOutboundShutdownPackets(nil)
+
+		return rawPackets, ok, true
+	}
+
+	// A retransmitted or crossed SHUTDOWN must not sit behind unrelated
+	// control traffic while the peer is waiting for SHUTDOWN ACK.
+	if a.getState() == shutdownAckSent && a.willSendShutdownAck {
+		rawPackets, ok := a.gatherOutboundShutdownPackets(nil)
+
+		return rawPackets, ok, false
+	}
+
+	// DATA received after sending SHUTDOWN requires an immediate updated
+	// SHUTDOWN response, plus a SACK when gaps or duplicates require one.
+	if a.getState() == shutdownSent && a.willSendShutdown {
+		rawPackets := a.gatherOutboundSackPackets(nil)
+		rawPackets, ok := a.gatherOutboundShutdownPackets(rawPackets)
+
+		return rawPackets, ok, false
+	}
+
+	return nil, true, false
+}
+
+// gatherOutbound gathers outgoing packets. The returned bool value set to
+// false means the association should be closed down after the final send.
+func (a *Association) gatherOutbound() ([][]byte, bool) {
+	a.lock.Lock()
+	defer a.lock.Unlock()
+
+	rawPackets, ok, terminal := a.gatherOutboundPriorityPackets()
+	if terminal {
+		return rawPackets, ok
+	}
 
 	if a.controlQueue.size() > 0 {
 		for _, p := range a.controlQueue.popAll() {
@@ -1501,8 +1744,6 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 
 	state := a.getState()
 
-	ok := true
-
 	switch state {
 	case established:
 		budgetUnits := a.tlrCurrentBurstBudgetScaledLocked()
@@ -1515,17 +1756,25 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		// control traffic shouldn't be limited.
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets)
-	case shutdownPending, shutdownSent, shutdownReceived:
+	case shutdownPending, shutdownReceived:
 		budgetUnits := a.tlrCurrentBurstBudgetScaledLocked()
 		consumed := false
 
 		rawPackets = a.gatherDataPacketsToRetransmit(rawPackets, &budgetUnits, &consumed)
+		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &budgetUnits, &consumed)
 		rawPackets = a.gatherOutboundFastRetransmissionPackets(rawPackets, &budgetUnits, &consumed)
+		a.advanceShutdownAfterDataDrain(state)
 
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
+		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets)
 		rawPackets, ok = a.gatherOutboundShutdownPackets(rawPackets)
+	case shutdownSent:
+		rawPackets = a.gatherOutboundSackPackets(rawPackets)
+		rawPackets, ok = a.gatherOutboundShutdownPackets(rawPackets)
+		rawPackets = a.gatherOutboundReconfigPackets(rawPackets)
 	case shutdownAckSent:
 		rawPackets, ok = a.gatherOutboundShutdownPackets(rawPackets)
+		rawPackets = a.gatherOutboundReconfigPackets(rawPackets)
 	}
 
 	return rawPackets, ok
@@ -1660,6 +1909,32 @@ func (a *Association) SRTT() float64 {
 	return a.srtt.Load().(float64) //nolint:forcetypeassert
 }
 
+// Metadata returns negotiated association metadata. The ok return value is false
+// until the SCTP handshake has completed.
+func (a *Association) Metadata() (AssociationMetadata, bool) {
+	a.lock.RLock()
+	defer a.lock.RUnlock()
+
+	if a.getState() != established {
+		return AssociationMetadata{}, false
+	}
+
+	partialReliabilityMode := PartialReliabilityModeNone
+	switch {
+	case a.useIForwardTSN:
+		partialReliabilityMode = PartialReliabilityModeIForwardTSN
+	case a.useForwardTSN:
+		partialReliabilityMode = PartialReliabilityModeForwardTSN
+	}
+
+	return AssociationMetadata{
+		MessageInterleavingEnabled:   a.useInterleaving,
+		PartialReliabilityMode:       partialReliabilityMode,
+		ZeroChecksumSendingEnabled:   a.sendZeroChecksum,
+		ZeroChecksumReceivingEnabled: a.recvZeroChecksum,
+	}, true
+}
+
 // getMaxTSNOffset returns the maximum offset over the current cummulative TSN that
 // we are willing to enqueue. This ensures that we keep the bytes utilized in the receive
 // buffer within a small multiple of the user provided max receive buffer size.
@@ -1670,15 +1945,105 @@ func getMaxTSNOffset(maxReceiveBufferSize uint32) uint32 {
 	return offset
 }
 
-func setSupportedExtensions(init *chunkInitCommon) {
+func setSupportedExtensions(init *chunkInitCommon, enableInterleaving bool) {
 	// nolint:godox
 	// TODO RFC5061 https://tools.ietf.org/html/rfc6525#section-5.2
 	// An implementation supporting this (Supported Extensions Parameter)
 	// extension MUST list the ASCONF, the ASCONF-ACK, and the AUTH chunks
 	// in its INIT and INIT-ACK parameters.
+	chunkTypes := []chunkType{ctReconfig, ctForwardTSN}
+	if enableInterleaving {
+		chunkTypes = append(chunkTypes, ctIData, ctIForwardTSN)
+	}
 	init.params = append(init.params, &paramSupportedExtensions{
-		ChunkTypes: []chunkType{ctReconfig, ctForwardTSN},
+		ChunkTypes: chunkTypes,
 	})
+}
+
+type supportedExtensions struct {
+	forwardTSN   bool
+	interleaving bool
+	iForwardTSN  bool
+}
+
+func getSupportedExtensions(params []param) supportedExtensions {
+	var extensions supportedExtensions
+	for _, param := range params {
+		if supported, ok := param.(*paramSupportedExtensions); ok {
+			parsed := supportedExtensionsFromChunkTypes(supported.ChunkTypes)
+			extensions.forwardTSN = extensions.forwardTSN || parsed.forwardTSN
+			extensions.interleaving = extensions.interleaving || parsed.interleaving
+			extensions.iForwardTSN = extensions.iForwardTSN || parsed.iForwardTSN
+		}
+	}
+
+	return extensions
+}
+
+func supportedExtensionsFromChunkTypes(chunkTypes []chunkType) supportedExtensions {
+	var extensions supportedExtensions
+	for _, t := range chunkTypes {
+		switch t {
+		case ctForwardTSN:
+			extensions.forwardTSN = true
+		case ctIData:
+			extensions.interleaving = true
+		case ctIForwardTSN:
+			extensions.iForwardTSN = true
+		default:
+		}
+	}
+
+	return extensions
+}
+
+func (a *Association) updateInterleavingState() error {
+	useInterleaving := a.localInterleaving && a.peerInterleaving
+	if useInterleaving != a.useInterleaving {
+		if err := a.pendingQueue.setInterleaving(useInterleaving); err != nil {
+			return err
+		}
+
+		a.useInterleaving = useInterleaving
+		a.maxPayloadSize = maxPayloadSizeForMTU(a.mtu, useInterleaving)
+	}
+
+	if useInterleaving {
+		a.useIForwardTSN = a.peerIForwardTSN && a.localInterleaving
+		a.useForwardTSN = false
+	} else {
+		a.useIForwardTSN = false
+		a.useForwardTSN = a.peerForwardTSN
+	}
+
+	return nil
+}
+
+func (a *Association) partialReliabilityEnabled() bool {
+	return a.useForwardTSN || a.useIForwardTSN
+}
+
+// The caller should hold the lock.
+func (a *Association) abortProtocolViolation(reason string) {
+	a.log.Warnf("[%s] protocol violation: %s", a.name, reason)
+	a.willSendAbort = true
+	a.willSendAbortCause = &errorCauseProtocolViolation{
+		errorCauseHeader:      errorCauseHeader{code: protocolViolation},
+		additionalInformation: []byte(reason),
+	}
+	a.awakeWriteLoop()
+}
+
+// The caller should hold the lock.
+func (a *Association) retransmitShutdownAck() {
+	if a.shutdownCompletePending {
+		return
+	}
+
+	a.t2Shutdown.stop()
+	a.willSendShutdown = false
+	a.willSendShutdownAck = true
+	a.awakeWriteLoop()
 }
 
 // The caller should hold the lock.
@@ -1687,6 +2052,16 @@ func setSupportedExtensions(init *chunkInitCommon) {
 func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, error) {
 	state := a.getState()
 	a.log.Debugf("[%s] chunkInit received in state '%s'", a.name, getAssociationStateString(state))
+
+	if state == shutdownAckSent {
+		// RFC 9260 Section 9.2: only an INIT whose SCTP port pair belongs
+		// to this association triggers a retransmission of SHUTDOWN ACK.
+		if a.sourcePort == pkt.destinationPort && a.destinationPort == pkt.sourcePort {
+			a.retransmitShutdownAck()
+		}
+
+		return nil, nil
+	}
 
 	// https://tools.ietf.org/html/rfc4960#section-5.2.1
 	// Upon receipt of an INIT in the COOKIE-WAIT state, an endpoint MUST
@@ -1720,21 +2095,33 @@ func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, 
 	a.setRWND(initChunk.advertisedReceiverWindowCredit)
 	a.log.Debugf("[%s] initial rwnd=%d", a.name, a.RWND())
 
+	a.peerInterleaving = false
+	a.peerForwardTSN = false
+	a.peerIForwardTSN = false
+
 	for _, param := range initChunk.params {
-		switch v := param.(type) { // nolint:gocritic
+		switch val := param.(type) { // nolint:gocritic
 		case *paramSupportedExtensions:
-			for _, t := range v.ChunkTypes {
-				if t == ctForwardTSN {
-					a.log.Debugf("[%s] use ForwardTSN (on init)", a.name)
-					a.useForwardTSN = true
-				}
-			}
+			extensions := supportedExtensionsFromChunkTypes(val.ChunkTypes)
+			a.peerForwardTSN = a.peerForwardTSN || extensions.forwardTSN
+			a.peerInterleaving = a.peerInterleaving || extensions.interleaving
+			a.peerIForwardTSN = a.peerIForwardTSN || extensions.iForwardTSN
 		case *paramZeroChecksumAcceptable:
-			a.sendZeroChecksum = v.edmid == dtlsErrorDetectionMethod
+			a.sendZeroChecksum = val.edmid == dtlsErrorDetectionMethod
 		}
 	}
 
-	if !a.useForwardTSN {
+	if err := a.updateInterleavingState(); err != nil {
+		return nil, err
+	}
+	if a.useInterleaving { //nolint:nestif,gocritic
+		a.log.Debugf("[%s] use interleaving (on init)", a.name)
+		if !a.useIForwardTSN {
+			a.log.Warnf("[%s] not using I-ForwardTSN (on init)", a.name)
+		}
+	} else if a.useForwardTSN {
+		a.log.Debugf("[%s] use ForwardTSN (on init)", a.name)
+	} else {
 		a.log.Warnf("[%s] not using ForwardTSN (on init)", a.name)
 	}
 
@@ -1768,7 +2155,7 @@ func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, 
 	}
 	a.log.Debugf("[%s] sendZeroChecksum=%t (on init)", a.name, a.sendZeroChecksum)
 
-	setSupportedExtensions(&initAck.chunkInitCommon)
+	setSupportedExtensions(&initAck.chunkInitCommon, a.localInterleaving)
 
 	outbound.chunks = []chunk{initAck}
 
@@ -1814,26 +2201,38 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 	a.t1Init.stop()
 	a.storedInit = nil
 
+	a.peerInterleaving = false
+	a.peerForwardTSN = false
+	a.peerIForwardTSN = false
+
 	var cookieParam *paramStateCookie
 	for _, param := range initChunkAck.params {
-		switch v := param.(type) {
+		switch val := param.(type) {
 		case *paramStateCookie:
-			cookieParam = v
+			cookieParam = val
 		case *paramSupportedExtensions:
-			for _, t := range v.ChunkTypes {
-				if t == ctForwardTSN {
-					a.log.Debugf("[%s] use ForwardTSN (on initAck)", a.name)
-					a.useForwardTSN = true
-				}
-			}
+			extensions := supportedExtensionsFromChunkTypes(val.ChunkTypes)
+			a.peerForwardTSN = a.peerForwardTSN || extensions.forwardTSN
+			a.peerInterleaving = a.peerInterleaving || extensions.interleaving
+			a.peerIForwardTSN = a.peerIForwardTSN || extensions.iForwardTSN
 		case *paramZeroChecksumAcceptable:
-			a.sendZeroChecksum = v.edmid == dtlsErrorDetectionMethod
+			a.sendZeroChecksum = val.edmid == dtlsErrorDetectionMethod
 		}
 	}
 
 	a.log.Debugf("[%s] sendZeroChecksum=%t (on initAck)", a.name, a.sendZeroChecksum)
 
-	if !a.useForwardTSN {
+	if err := a.updateInterleavingState(); err != nil {
+		return err
+	}
+	if a.useInterleaving { //nolint:gocritic
+		a.log.Tracef("[%s] use interleaving (on initAck)", a.name)
+		if !a.useIForwardTSN {
+			a.log.Warnf("[%s] not using I-ForwardTSN (on initAck)", a.name)
+		}
+	} else if a.useForwardTSN {
+		a.log.Tracef("[%s] use ForwardTSN (on initAck)", a.name)
+	} else {
 		a.log.Warnf("[%s] not using ForwardTSN (on initAck)", a.name)
 	}
 	if cookieParam == nil {
@@ -1958,7 +2357,11 @@ func (a *Association) handleCookieEcho(cookieEcho *chunkCookieEcho) []*packet {
 		a.t1Cookie.stop()
 		a.storedCookieEcho = nil
 
-		a.setState(established)
+		if err := a.establish("cookieEcho"); err != nil {
+			a.completeHandshake(err)
+
+			return nil
+		}
 		if !a.completeHandshake(nil) {
 			return nil
 		}
@@ -1989,47 +2392,59 @@ func (a *Association) handleCookieAck() {
 	a.t1Cookie.stop()
 	a.storedCookieEcho = nil
 
-	a.setState(established)
+	if err := a.establish("cookieAck"); err != nil {
+		a.completeHandshake(err)
+
+		return
+	}
 	a.completeHandshake(nil)
+}
+
+func isDataReceiveState(state uint32) bool {
+	return state == established || state == shutdownPending || state == shutdownSent
+}
+
+func (a *Association) canHandleData(state uint32) bool {
+	return !a.shutdownCompletePending && isDataReceiveState(state)
 }
 
 // The caller should hold the lock.
 func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
+	state := a.getState()
+	if !a.canHandleData(state) {
+		return nil
+	}
+
+	if chunkPayload.isIData() != a.useInterleaving {
+		if chunkPayload.isIData() {
+			a.abortProtocolViolation("received I-DATA without interleaving negotiated")
+		} else {
+			a.abortProtocolViolation("received DATA with interleaving negotiated")
+		}
+
+		return nil
+	}
+
 	a.log.Tracef("[%s] DATA: tsn=%d immediateSack=%v len=%d",
 		a.name, chunkPayload.tsn, chunkPayload.immediateSack, len(chunkPayload.userData))
 	a.stats.incDATAs()
 
+	if state == shutdownSent {
+		// RFC 9260 Sections 6 and 9.2 require DATA received in
+		// SHUTDOWN-SENT to be acknowledged without delay and answered with a
+		// SHUTDOWN. Restart T2 when that SHUTDOWN is sent.
+		a.willSendShutdown = true
+		a.t2Shutdown.stop()
+	}
+
 	canPush := a.payloadQueue.canPush(chunkPayload.tsn)
-	if canPush { //nolint:nestif
-		stream := a.getOrCreateStream(chunkPayload.streamIdentifier, true, PayloadTypeUnknown)
-		if stream == nil {
-			// silently discard the data. (sender will retry on T3-rtx timeout)
-			// see pion/sctp#30
-			a.log.Debugf("[%s] discard %d", a.name, chunkPayload.streamSequenceNumber)
+	if canPush {
+		if !a.acceptPayloadData(chunkPayload) {
+			if state == shutdownSent {
+				return a.handlePeerLastTSNAndAcknowledgement(true)
+			}
 
 			return nil
-		}
-
-		if a.getMyReceiverWindowCredit() > 0 {
-			// Pass the new chunk to stream level as soon as it arrives
-			a.payloadQueue.push(chunkPayload.tsn)
-			stream.handleData(chunkPayload)
-		} else {
-			// Receive buffer is full
-			lastTSN, ok := a.payloadQueue.getLastTSNReceived()
-			if ok && sna32LT(chunkPayload.tsn, lastTSN) {
-				a.log.Debugf(
-					"[%s] receive buffer full, but accepted as this is a missing chunk with tsn=%d ssn=%d",
-					a.name, chunkPayload.tsn, chunkPayload.streamSequenceNumber,
-				)
-				a.payloadQueue.push(chunkPayload.tsn)
-				stream.handleData(chunkPayload)
-			} else {
-				a.log.Debugf(
-					"[%s] receive buffer full. dropping DATA with tsn=%d ssn=%d",
-					a.name, chunkPayload.tsn, chunkPayload.streamSequenceNumber,
-				)
-			}
 		}
 	}
 
@@ -2043,8 +2458,58 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 	gapDetected := sna32GT(chunkPayload.tsn, expectedTSN)
 
 	sackNow := chunkPayload.immediateSack || gapDetected
+	if state == shutdownSent {
+		sackNow = true
+	}
 
 	return a.handlePeerLastTSNAndAcknowledgement(sackNow)
+}
+
+// The caller should hold the lock.
+func (a *Association) acceptPayloadData(chunkPayload *chunkPayloadData) bool {
+	stream := a.getOrCreateStream(chunkPayload.streamIdentifier, true, PayloadTypeUnknown)
+	if stream == nil {
+		// silently discard the data. (sender will retry on T3-rtx timeout)
+		// see pion/sctp#30
+		a.log.Debugf("[%s] discard %d", a.name, chunkPayload.streamSequenceNumber)
+
+		return false
+	}
+
+	if a.getMyReceiverWindowCredit() > 0 {
+		// Pass the new chunk to stream level as soon as it arrives
+		return a.pushPayloadDataToStream(stream, chunkPayload)
+	}
+
+	// Receive buffer is full
+	lastTSN, ok := a.payloadQueue.getLastTSNReceived()
+	if !ok || !sna32LT(chunkPayload.tsn, lastTSN) {
+		a.log.Debugf(
+			"[%s] receive buffer full. dropping DATA with tsn=%d ssn=%d",
+			a.name, chunkPayload.tsn, chunkPayload.streamSequenceNumber,
+		)
+
+		return true
+	}
+
+	a.log.Debugf(
+		"[%s] receive buffer full, but accepted as this is a missing chunk with tsn=%d ssn=%d",
+		a.name, chunkPayload.tsn, chunkPayload.streamSequenceNumber,
+	)
+
+	return a.pushPayloadDataToStream(stream, chunkPayload)
+}
+
+// The caller should hold the lock.
+func (a *Association) pushPayloadDataToStream(stream *Stream, chunkPayload *chunkPayloadData) bool {
+	a.payloadQueue.push(chunkPayload.tsn)
+	if err := stream.handleData(chunkPayload); err != nil {
+		a.abortProtocolViolation(err.Error())
+
+		return false
+	}
+
+	return true
 }
 
 // A common routine for handleData and handleForwardTSN routines
@@ -2145,10 +2610,13 @@ func (a *Association) createStream(streamIdentifier uint16, accept bool) *Stream
 	stream := &Stream{
 		association:      a,
 		streamIdentifier: streamIdentifier,
-		reassemblyQueue:  newReassemblyQueue(streamIdentifier),
-		log:              a.log,
-		name:             fmt.Sprintf("%d:%s", streamIdentifier, a.name),
-		writeDeadline:    deadline.New(),
+		reassemblyQueue: newReassemblyQueue(
+			streamIdentifier,
+			a.maxReassemblyQueueEntries,
+		),
+		log:           a.log,
+		name:          fmt.Sprintf("%d:%s", streamIdentifier, a.name),
+		writeDeadline: deadline.New(),
 	}
 
 	stream.readNotifier = sync.NewCond(&stream.lock)
@@ -2205,6 +2673,42 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 ) {
 	bytesAckedPerStream = map[uint16]int{}
 	now := time.Now() // capture the time for this SACK
+
+	// Validate that full range exists in the inflight queue to prevent partial pops
+	// left over from an invalid SACK that causes the cumulativeTSNAckPoint to be updated
+	// incorrectly and causes weird state and race conditions.
+	if sna32LT(a.cumulativeTSNAckPoint, selectiveAckChunk.cumulativeTSNAck) {
+		firstTSN := a.cumulativeTSNAckPoint + 1
+		if _, ok := a.inflightQueue.get(firstTSN); !ok {
+			return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, firstTSN)
+		}
+		if _, ok := a.inflightQueue.get(selectiveAckChunk.cumulativeTSNAck); !ok {
+			return nil, 0, time.Time{}, 0, false,
+				fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, selectiveAckChunk.cumulativeTSNAck)
+		}
+	}
+	for _, gap := range selectiveAckChunk.gapAckBlocks {
+		if gap.start == 0 {
+			return nil, 0, time.Time{}, 0, false,
+				fmt.Errorf("%w: %v", ErrTSNRequestNotExist, selectiveAckChunk.cumulativeTSNAck)
+		}
+		if gap.start > gap.end {
+			return nil, 0, time.Time{}, 0, false,
+				fmt.Errorf("%w: invalid Gap Ack Block %d-%d", ErrTSNRequestNotExist, gap.start, gap.end)
+		}
+
+		firstTSN := selectiveAckChunk.cumulativeTSNAck + uint32(gap.start)
+		if _, ok := a.inflightQueue.get(firstTSN); !ok {
+			return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrTSNRequestNotExist, firstTSN)
+		}
+		lastTSN := selectiveAckChunk.cumulativeTSNAck + uint32(gap.end)
+		if lastTSN != firstTSN {
+			if _, ok := a.inflightQueue.get(lastTSN); !ok {
+				return nil, 0, time.Time{}, 0, false,
+					fmt.Errorf("%w: %v", ErrTSNRequestNotExist, lastTSN)
+			}
+		}
+	}
 
 	// New ack point, so pop all ACKed packets from inflightQueue
 	// We add 1 because the "currentAckPoint" has already been popped from the inflight queue
@@ -2284,8 +2788,8 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 
 	// Mark selectively acknowledged chunks as "acked"
 	for _, g := range selectiveAckChunk.gapAckBlocks {
-		for i := g.start; i <= g.end; i++ {
-			tsn := selectiveAckChunk.cumulativeTSNAck + uint32(i)
+		for i := uint32(g.start); i <= uint32(g.end); i++ {
+			tsn := selectiveAckChunk.cumulativeTSNAck + i
 			chunkPayload, ok := a.inflightQueue.get(tsn)
 			if !ok {
 				return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
@@ -2471,21 +2975,20 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 	return nil
 }
 
+type acknowledgementResult struct {
+	htna                    uint32
+	newestDeliveredSendTime time.Time
+	newestDeliveredOrigTSN  uint32
+	processed               bool
+	cumTSNAckPointAdvanced  bool
+	deliveredFound          bool
+}
+
+// processAcknowledgement applies the fields shared by SACK and SHUTDOWN.
 // The caller should hold the lock.
-//
-//nolint:cyclop
-func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
-	a.log.Tracef(
-		"[%s] SACK: cumTSN=%d a_rwnd=%d",
-		a.name, selectiveAckChunk.cumulativeTSNAck, selectiveAckChunk.advertisedReceiverWindowCredit,
-	)
-	state := a.getState()
-	if state != established && state != shutdownPending && state != shutdownReceived {
-		return nil
-	}
-
-	a.stats.incSACKsReceived()
-
+func (a *Association) processAcknowledgement(
+	selectiveAckChunk *chunkSelectiveAck,
+) (acknowledgementResult, error) {
 	if sna32GT(a.cumulativeTSNAckPoint, selectiveAckChunk.cumulativeTSNAck) {
 		// RFC 4960 sec 6.2.1.  Processing a Received SACK
 		// D)
@@ -2500,7 +3003,7 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 			selectiveAckChunk.cumulativeTSNAck,
 			a.cumulativeTSNAckPoint)
 
-		return nil
+		return acknowledgementResult{}, nil
 	}
 
 	// Process selective ack
@@ -2508,7 +3011,7 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 		newestDeliveredSendTime, newestDeliveredOrigTSN,
 		deliveredFound, err := a.processSelectiveAck(selectiveAckChunk)
 	if err != nil {
-		return err
+		return acknowledgementResult{}, err
 	}
 
 	var totalBytesAcked int
@@ -2536,29 +3039,34 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 		}
 	}
 
-	// New rwnd value
-	// RFC 4960 sec 6.2.1.  Processing a Received SACK
-	// D)
-	//   ii) Set rwnd equal to the newly received a_rwnd minus the number
-	//       of bytes still outstanding after processing the Cumulative
-	//       TSN Ack and the Gap Ack Blocks.
+	return acknowledgementResult{
+		htna:                    htna,
+		newestDeliveredSendTime: newestDeliveredSendTime,
+		newestDeliveredOrigTSN:  newestDeliveredOrigTSN,
+		processed:               true,
+		cumTSNAckPointAdvanced:  cumTSNAckPointAdvanced,
+		deliveredFound:          deliveredFound,
+	}, nil
+}
 
-	// bytes acked were already subtracted by markAsAcked() method
-	bytesOutstanding := uint32(a.inflightQueue.getNumBytes()) //nolint:gosec // G115
-	if bytesOutstanding >= selectiveAckChunk.advertisedReceiverWindowCredit {
-		a.setRWND(0)
-	} else {
-		a.setRWND(selectiveAckChunk.advertisedReceiverWindowCredit - bytesOutstanding)
-	}
-
-	err = a.processFastRetransmission(
-		selectiveAckChunk.cumulativeTSNAck, selectiveAckChunk.gapAckBlocks, htna, cumTSNAckPointAdvanced,
+// finishAcknowledgement applies acknowledgement processing that does not
+// depend on SACK-only fields.
+// The caller should hold the lock.
+func (a *Association) finishAcknowledgement(
+	selectiveAckChunk *chunkSelectiveAck,
+	result acknowledgementResult,
+) error {
+	err := a.processFastRetransmission(
+		selectiveAckChunk.cumulativeTSNAck,
+		selectiveAckChunk.gapAckBlocks,
+		result.htna,
+		result.cumTSNAckPointAdvanced,
 	)
 	if err != nil {
 		return err
 	}
 
-	if a.useForwardTSN {
+	if a.partialReliabilityEnabled() {
 		// RFC 3758 Sec 3.5 C1
 		if sna32LT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
 			a.advancedPeerTSNAckPoint = a.cumulativeTSNAckPoint
@@ -2585,13 +3093,60 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 		a.awakeWriteLoop()
 	}
 
-	a.postprocessSack(state, cumTSNAckPointAdvanced)
+	return nil
+}
+
+// The caller should hold the lock.
+//
+//nolint:cyclop
+func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
+	a.log.Tracef(
+		"[%s] SACK: cumTSN=%d a_rwnd=%d",
+		a.name, selectiveAckChunk.cumulativeTSNAck, selectiveAckChunk.advertisedReceiverWindowCredit,
+	)
+	state := a.getState()
+	if state != established && state != shutdownPending && state != shutdownReceived {
+		return nil
+	}
+
+	a.stats.incSACKsReceived()
+
+	result, err := a.processAcknowledgement(selectiveAckChunk)
+	if err != nil || !result.processed {
+		return err
+	}
+
+	// New rwnd value
+	// RFC 4960 sec 6.2.1.  Processing a Received SACK
+	// D)
+	//   ii) Set rwnd equal to the newly received a_rwnd minus the number
+	//       of bytes still outstanding after processing the Cumulative
+	//       TSN Ack and the Gap Ack Blocks.
+
+	// bytes acked were already subtracted by markAsAcked() method
+	bytesOutstanding := uint32(a.inflightQueue.getNumBytes()) //nolint:gosec // G115
+	if bytesOutstanding >= selectiveAckChunk.advertisedReceiverWindowCredit {
+		a.setRWND(0)
+	} else {
+		a.setRWND(selectiveAckChunk.advertisedReceiverWindowCredit - bytesOutstanding)
+	}
+
+	if err = a.finishAcknowledgement(selectiveAckChunk, result); err != nil {
+		return err
+	}
+
+	a.postprocessSack(state, result.cumTSNAckPointAdvanced)
 
 	// RACK
-	a.onRackAfterSACK(deliveredFound, newestDeliveredSendTime, newestDeliveredOrigTSN, selectiveAckChunk)
+	a.onRackAfterSACK(
+		result.deliveredFound,
+		result.newestDeliveredSendTime,
+		result.newestDeliveredOrigTSN,
+		selectiveAckChunk,
+	)
 
 	// adaptive burst mitigation
-	ackProgress := cumTSNAckPointAdvanced || deliveredFound
+	ackProgress := result.cumTSNAckPointAdvanced || result.deliveredFound
 	a.tlrMaybeFinishLocked(ackProgress)
 
 	return nil
@@ -2605,16 +3160,14 @@ func (a *Association) postprocessSack(state uint32, shouldAwakeWriteLoop bool) {
 		// Start timer. (noop if already started)
 		a.log.Tracef("[%s] T3-rtx timer start (pt3)", a.name)
 		a.t3RTX.start(a.rtoMgr.getRTO())
-	case state == shutdownPending:
-		// No more outstanding, send shutdown.
+	case a.pendingQueue.size() > 0:
+		// The SACK opened room for DATA accepted before shutdown started.
 		shouldAwakeWriteLoop = true
-		a.willSendShutdown = true
-		a.setState(shutdownSent)
-	case state == shutdownReceived:
-		// No more outstanding, send shutdown ack.
-		shouldAwakeWriteLoop = true
-		a.willSendShutdownAck = true
-		a.setState(shutdownAckSent)
+	default:
+		// No more queued or outstanding DATA; advance shutdown if needed.
+		if a.advanceShutdownAfterDataDrain(state) {
+			shouldAwakeWriteLoop = true
+		}
 	}
 
 	if shouldAwakeWriteLoop {
@@ -2623,28 +3176,148 @@ func (a *Association) postprocessSack(state uint32, shouldAwakeWriteLoop bool) {
 }
 
 // The caller should hold the lock.
-func (a *Association) handleShutdown(_ *chunkShutdown) {
-	state := a.getState()
+func (a *Association) advanceShutdownAfterDataDrain(state uint32) bool {
+	if a.hasPendingOrInflightData() {
+		return false
+	}
 
 	switch state {
-	case established:
-		if a.inflightQueue.size() > 0 {
+	case shutdownPending:
+		a.willSendShutdown = true
+		a.setState(shutdownSent)
+	case shutdownReceived:
+		a.willSendShutdownAck = true
+		a.setState(shutdownAckSent)
+	default:
+		return false
+	}
+
+	return true
+}
+
+// The caller should hold the lock.
+func (a *Association) hasPendingOrInflightData() bool {
+	return a.pendingQueue.size() > 0 || a.inflightQueue.size() > 0
+}
+
+// processShutdownAcknowledgement processes the Cumulative TSN Ack carried by
+// a SHUTDOWN without applying SACK-only fields such as a_rwnd.
+// The caller should hold the lock.
+func (a *Association) processShutdownAcknowledgement(c *chunkShutdown) error {
+	// RFC 9260 Section 9.2 permits SHUTDOWN to cumulatively acknowledge
+	// contiguous DATA without a separate SACK.
+	ack := &chunkSelectiveAck{cumulativeTSNAck: c.cumulativeTSNAck}
+	result, err := a.processAcknowledgement(ack)
+	if err != nil {
+		return err
+	}
+	if result.processed {
+		if err = a.finishAcknowledgement(ack, result); err != nil {
+			return err
+		}
+
+		a.onRackAfterSACK(
+			result.deliveredFound,
+			result.newestDeliveredSendTime,
+			result.newestDeliveredOrigTSN,
+			ack,
+		)
+		a.tlrMaybeFinishLocked(result.cumTSNAckPointAdvanced || result.deliveredFound)
+	}
+
+	return nil
+}
+
+func isShutdownHandleState(state uint32) bool {
+	switch state {
+	case established, shutdownPending, shutdownReceived, shutdownSent:
+		return true
+	default:
+		return false
+	}
+}
+
+func entersShutdownReceived(state uint32) bool {
+	return state == established || state == shutdownPending
+}
+
+// The caller should hold the lock.
+func (a *Association) finishShutdownHandling(state uint32) {
+	switch state {
+	case established, shutdownPending, shutdownReceived:
+		if a.hasPendingOrInflightData() {
 			a.setState(shutdownReceived)
+			if a.pendingQueue.size() > 0 {
+				a.awakeWriteLoop()
+			}
 		} else {
-			// No more outstanding, send shutdown ack.
+			// No more queued or outstanding DATA, send shutdown ack.
 			a.willSendShutdownAck = true
 			a.setState(shutdownAckSent)
 
 			a.awakeWriteLoop()
 		}
+	}
+}
 
-		// a.cumulativeTSNAckPoint = c.cumulativeTSNAck
-	case shutdownSent:
+// The caller should hold the lock.
+func (a *Association) handleShutdown(shutdown *chunkShutdown) error {
+	if a.shutdownCompletePending {
+		return nil
+	}
+
+	state := a.getState()
+	if state == shutdownAckSent {
+		// Continue responding to retransmitted SHUTDOWN chunks after reaching
+		// SHUTDOWN-RECEIVED, as required by RFC 9260 Section 9.2.
+		a.retransmitShutdownAck()
+
+		return nil
+	}
+
+	if state == shutdownSent {
+		// RFC 9260 Section 9.2 requires an immediate SHUTDOWN ACK for a
+		// crossed shutdown. Since SHUTDOWN-SENT is entered only after all
+		// outbound DATA has been acknowledged, the peer's cumulative TSN ACK
+		// cannot release any additional DATA and must not delay the response.
+		a.t2Shutdown.stop()
+		a.willSendShutdown = false
 		a.willSendShutdownAck = true
 		a.setState(shutdownAckSent)
 
 		a.awakeWriteLoop()
+
+		return nil
 	}
+
+	if !isShutdownHandleState(state) {
+		return nil
+	}
+
+	if entersShutdownReceived(state) {
+		// Reject new user DATA before acknowledgement processing can release
+		// a.lock and invoke a stream's OnBufferedAmountLow callback.
+		a.setState(shutdownReceived)
+	}
+
+	previousCumulativeTSNAckPoint := a.cumulativeTSNAckPoint
+	if err := a.processShutdownAcknowledgement(shutdown); err != nil {
+		// Invalid acknowledgement fields are rejected before the transmit
+		// acknowledgement point advances. Restore the pre-SHUTDOWN state so a
+		// malformed chunk cannot strand the association in SHUTDOWN-RECEIVED.
+		if a.cumulativeTSNAckPoint == previousCumulativeTSNAckPoint {
+			a.setState(state)
+		}
+
+		return err
+	}
+
+	if entersShutdownReceived(state) {
+		a.unblockPendingWrites()
+	}
+	a.finishShutdownHandling(state)
+
+	return nil
 }
 
 // The caller should hold the lock.
@@ -2652,6 +3325,9 @@ func (a *Association) handleShutdownAck(_ *chunkShutdownAck) {
 	state := a.getState()
 	if state == shutdownSent || state == shutdownAckSent {
 		a.t2Shutdown.stop()
+		a.willSendShutdown = false
+		a.willSendShutdownAck = false
+		a.shutdownCompletePending = true
 		a.willSendShutdownComplete = true
 
 		a.awakeWriteLoop()
@@ -2722,6 +3398,52 @@ func (a *Association) createForwardTSN() *chunkForwardTSN {
 	return fwdtsn
 }
 
+// createIForwardTSN generates I-FORWARD-TSN chunk.
+// The caller should hold the lock.
+func (a *Association) createIForwardTSN() *chunkIForwardTSN {
+	ordered := map[uint16]uint32{}
+	unordered := map[uint16]uint32{}
+	for i := a.cumulativeTSNAckPoint + 1; sna32LTE(i, a.advancedPeerTSNAckPoint); i++ {
+		c, ok := a.inflightQueue.get(i)
+		if !ok {
+			break
+		}
+		if c.unordered {
+			mid, ok := unordered[c.streamIdentifier]
+			if !ok || sna32LT(mid, c.messageIdentifier) {
+				unordered[c.streamIdentifier] = c.messageIdentifier
+			}
+		} else {
+			mid, ok := ordered[c.streamIdentifier]
+			if !ok || sna32LT(mid, c.messageIdentifier) {
+				ordered[c.streamIdentifier] = c.messageIdentifier
+			}
+		}
+	}
+
+	fwdtsn := &chunkIForwardTSN{
+		newCumulativeTSN: a.advancedPeerTSNAckPoint,
+		streams:          []chunkIForwardTSNStream{},
+	}
+
+	for si, mid := range ordered {
+		fwdtsn.streams = append(fwdtsn.streams, chunkIForwardTSNStream{
+			identifier:        si,
+			unordered:         false,
+			messageIdentifier: mid,
+		})
+	}
+	for si, mid := range unordered {
+		fwdtsn.streams = append(fwdtsn.streams, chunkIForwardTSNStream{
+			identifier:        si,
+			unordered:         true,
+			messageIdentifier: mid,
+		})
+	}
+
+	return fwdtsn
+}
+
 // createPacket wraps chunks in a packet.
 // The caller should hold the read lock.
 func (a *Association) createPacket(cs []chunk) *packet {
@@ -2763,6 +3485,12 @@ func (a *Association) handleReconfig(reconfigChunk *chunkReconfig) ([]*packet, e
 // The caller should hold the lock.
 func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 	a.log.Tracef("[%s] FwdTSN: %s", a.name, chunkTSN.String())
+
+	if a.useInterleaving {
+		a.abortProtocolViolation("received FORWARD-TSN with interleaving enabled")
+
+		return nil
+	}
 
 	if !a.useForwardTSN {
 		a.log.Warn("[%s] received FwdTSN but not enabled")
@@ -2808,10 +3536,7 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 	//   its cumulative TSN point to the value carried in the FORWARD TSN
 	//   chunk,
 
-	// Advance peerLastTSN
-	for sna32LT(a.peerLastTSN(), chunkTSN.newCumulativeTSN) {
-		a.payloadQueue.pop(true) // may not exist
-	}
+	a.payloadQueue.advanceCumulativeTSN(chunkTSN.newCumulativeTSN)
 
 	// Report new peerLastTSN value and abandoned largest SSN value to
 	// corresponding streams so that the abandoned chunks can be removed
@@ -2829,6 +3554,42 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 	// See https://github.com/pion/sctp/issues/106
 	for _, s := range a.streams {
 		s.handleForwardTSNForUnordered(chunkTSN.newCumulativeTSN)
+	}
+
+	return a.handlePeerLastTSNAndAcknowledgement(false)
+}
+
+// The caller should hold the lock.
+func (a *Association) handleIForwardTSN(chunkTSN *chunkIForwardTSN) []*packet {
+	a.log.Tracef("[%s] I-FwdTSN: %s", a.name, chunkTSN.String())
+
+	if !a.useIForwardTSN {
+		a.abortProtocolViolation("received I-FORWARD-TSN without support")
+
+		return nil
+	}
+
+	a.log.Tracef("[%s] should send ack? newCumTSN=%d peerLastTSN=%d",
+		a.name, chunkTSN.newCumulativeTSN, a.peerLastTSN())
+	if sna32LTE(chunkTSN.newCumulativeTSN, a.peerLastTSN()) {
+		a.log.Tracef("[%s] sending ack on I-Forward TSN", a.name)
+		a.ackState = ackStateImmediate
+		a.ackTimer.stop()
+		a.awakeWriteLoop()
+
+		return nil
+	}
+
+	a.payloadQueue.advanceCumulativeTSN(chunkTSN.newCumulativeTSN)
+
+	for _, forwarded := range chunkTSN.streams {
+		if s, ok := a.streams[forwarded.identifier]; ok {
+			if forwarded.unordered {
+				s.handleForwardTSNForUnorderedMID(forwarded.messageIdentifier)
+			} else {
+				s.handleForwardTSNForOrderedMID(forwarded.messageIdentifier)
+			}
+		}
 	}
 
 	return a.handlePeerLastTSNAndAcknowledgement(false)
@@ -2860,6 +3621,8 @@ func (a *Association) sendResetRequest(streamIdentifier uint16) error {
 }
 
 // The caller should hold the lock.
+//
+//nolint:cyclop
 func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 	switch par := raw.(type) {
 	case *paramOutgoingResetRequest:
@@ -2900,6 +3663,9 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 
 			return nil, nil //nolint:nilnil
 		}
+		if par.result == reconfigResultSuccessPerformed {
+			a.resetOutgoingStreamSequenceNumbers(par.reconfigResponseSequenceNumber)
+		}
 		delete(a.reconfigs, par.reconfigResponseSequenceNumber)
 		if len(a.reconfigs) == 0 {
 			a.tReconfig.stop()
@@ -2908,6 +3674,23 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 		return nil, nil //nolint:nilnil
 	default:
 		return nil, fmt.Errorf("%w: %t", ErrParamterType, par)
+	}
+}
+
+// The caller should hold the lock.
+func (a *Association) resetOutgoingStreamSequenceNumbers(reconfigRequestSequenceNumber uint32) {
+	reconfig := a.reconfigs[reconfigRequestSequenceNumber]
+	if reconfig == nil {
+		return
+	}
+	resetRequest, ok := reconfig.paramA.(*paramOutgoingResetRequest)
+	if !ok {
+		return
+	}
+	for _, id := range resetRequest.streamIdentifiers {
+		if s, ok := a.streams[id]; ok {
+			s.resetOutgoingStreamSequenceNumbers()
+		}
 	}
 }
 
@@ -3028,9 +3811,7 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 				break // no more rwnd
 			}
 
-			// compute current DATA chunk size including padding.
-			chunkBytes := int(dataChunkHeaderSize) + len(chunkPayload.userData)
-			chunkBytes += getPadding(chunkBytes)
+			chunkBytes := chunkPayload.chunkSizeInPacket()
 
 			// ensure MTU bundling matches bundleDataChunksIntoPackets().
 			addBytes := chunkBytes
@@ -3073,8 +3854,7 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 			c := a.pendingQueue.peek()
 			if c != nil && len(c.userData) > 0 {
 				// probe is a new packet: common header + chunk bytes.
-				chunkBytes := int(dataChunkHeaderSize) + len(c.userData)
-				chunkBytes += getPadding(chunkBytes)
+				chunkBytes := c.chunkSizeInPacket()
 				addBytes := int(commonHeaderSize) + chunkBytes
 
 				if addBytes <= int(a.MTU()) && a.tlrAllowSendLocked(budgetScaled, consumed, addBytes) {
@@ -3108,8 +3888,7 @@ func (a *Association) bundleDataChunksIntoPackets(chunks []*chunkPayloadData) []
 		//   single packet.  Furthermore, DATA chunks being retransmitted MAY be
 		//   bundled with new DATA chunks, as long as the resulting packet size
 		//   does not exceed the path MTU.
-		chunkSizeInPacket := int(dataChunkHeaderSize) + len(chunkPayload.userData)
-		chunkSizeInPacket += getPadding(chunkSizeInPacket)
+		chunkSizeInPacket := chunkPayload.chunkSizeInPacket()
 		if bytesInPacket+chunkSizeInPacket > int(a.MTU()) {
 			packets = append(packets, a.createPacket(chunksToSend))
 			chunksToSend = []chunk{}
@@ -3140,12 +3919,21 @@ func (a *Association) sendPayloadData(ctx context.Context, chunks []*chunkPayloa
 
 	if a.blockWrite {
 		for a.writePending {
+			writeNotify := a.writeNotify
 			a.lock.Unlock()
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-a.writeNotify:
-				a.lock.Lock()
+			case <-writeNotify:
+			}
+			a.lock.Lock()
+
+			state = a.getState()
+			if state != established {
+				a.lock.Unlock()
+
+				return fmt.Errorf("%w: state=%s", ErrPayloadDataStateNotExist,
+					getAssociationStateString(state))
 			}
 		}
 		a.writePending = true
@@ -3164,7 +3952,7 @@ func (a *Association) sendPayloadData(ctx context.Context, chunks []*chunkPayloa
 
 // The caller should hold the lock.
 func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadData) {
-	if !a.useForwardTSN {
+	if !a.partialReliabilityEnabled() {
 		return
 	}
 
@@ -3234,8 +4022,7 @@ func (a *Association) getDataPacketsToRetransmit(budgetScaled *int64, consumed *
 			break
 		}
 
-		chunkBytes := int(dataChunkHeaderSize) + len(chunkPayload.userData)
-		chunkBytes += getPadding(chunkBytes)
+		chunkBytes := chunkPayload.chunkSizeInPacket()
 
 		// retry as first chunk in a new packet if needed.
 		for {
@@ -3350,8 +4137,12 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 	var packets []*packet
 	var err error
 
-	if _, err = receivedChunk.check(); err != nil {
+	var abort bool
+	if abort, err = receivedChunk.check(); err != nil {
 		a.log.Errorf("[%s] failed validating chunk: %s ", a.name, err)
+		if abort && shouldAbortOnChunkValidationError(receivedChunk) {
+			a.abortProtocolViolation(err.Error())
+		}
 
 		return nil
 	}
@@ -3404,9 +4195,11 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 
 	case *chunkForwardTSN:
 		packets = a.handleForwardTSN(receivedChunk)
+	case *chunkIForwardTSN:
+		packets = a.handleIForwardTSN(receivedChunk)
 
 	case *chunkShutdown:
-		a.handleShutdown(receivedChunk)
+		err = a.handleShutdown(receivedChunk)
 	case *chunkShutdownAck:
 		a.handleShutdownAck(receivedChunk)
 	case *chunkShutdownComplete:
@@ -3435,6 +4228,32 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 	return nil
 }
 
+func shouldAbortOnChunkValidationError(receivedChunk chunk) bool {
+	switch receivedChunk.(type) {
+	case *chunkInit, *chunkInitAck, *chunkCookieEcho:
+		return false
+	default:
+		return true
+	}
+}
+
+// The caller should hold the lock.
+func (a *Association) onShutdownTimeout(nRtos uint) {
+	a.log.Debugf("[%s] retransmission of shutdown timeout (nRtos=%d): %v", a.name, nRtos)
+	if a.shutdownCompletePending {
+		return
+	}
+
+	switch a.getState() {
+	case shutdownSent:
+		a.willSendShutdown = true
+		a.awakeWriteLoop()
+	case shutdownAckSent:
+		a.willSendShutdownAck = true
+		a.awakeWriteLoop()
+	}
+}
+
 func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyclop
 	a.lock.Lock()
 	defer a.lock.Unlock()
@@ -3458,17 +4277,9 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 	}
 
 	if id == timerT2Shutdown {
-		a.log.Debugf("[%s] retransmission of shutdown timeout (nRtos=%d): %v", a.name, nRtos)
-		state := a.getState()
+		a.onShutdownTimeout(nRtos)
 
-		switch state {
-		case shutdownSent:
-			a.willSendShutdown = true
-			a.awakeWriteLoop()
-		case shutdownAckSent:
-			a.willSendShutdownAck = true
-			a.awakeWriteLoop()
-		}
+		return
 	}
 
 	if id == timerT3RTX { //nolint:nestif
@@ -3504,7 +4315,7 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 		//  A5) Any time the T3-rtx timer expires, on any destination, the sender
 		//  SHOULD try to advance the "Advanced.Peer.Ack.Point" by following
 		//  the procedures outlined in C2 - C5.
-		if a.useForwardTSN {
+		if a.partialReliabilityEnabled() {
 			// RFC 3758 Sec 3.5 C2
 			for i := a.advancedPeerTSNAckPoint + 1; ; i++ {
 				c, ok := a.inflightQueue.get(i)
@@ -4337,7 +5148,7 @@ func GenerateOutOfBandToken(opts ...ClientOption) ([]byte, error) {
 	init.numInboundStreams = math.MaxUint16
 	init.initiateTag = generateInitiateTag()
 	init.advertisedReceiverWindowCredit = config.MaxReceiveBufferSize
-	setSupportedExtensions(&init.chunkInitCommon)
+	setSupportedExtensions(&init.chunkInitCommon, config.enableInterleaving)
 
 	if config.EnableZeroChecksum {
 		init.params = append(init.params, &paramZeroChecksumAcceptable{edmid: dtlsErrorDetectionMethod})
