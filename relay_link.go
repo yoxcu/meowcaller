@@ -46,7 +46,7 @@ type relayLink struct {
 	done       chan struct{} // closed with the link
 	from       relayChannel  // of the packet Recv returned last; its caller's
 	receiver   relayReceiver // of the two channels; unused while there is one
-	postponed  bool // a close, as the receiver is not clear; logged
+	postponed  bool          // a close, as the receiver is not clear; logged
 	log        zerolog.Logger
 	uplinkLost func() // runs, on any goroutine, when the uplink died; nil: nobody asks
 }

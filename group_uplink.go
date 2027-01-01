@@ -100,7 +100,7 @@ func (u *groupUplink) roster(ctx context.Context, now time.Time, pids []uint32) 
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	reach, wait := u.update(now, pids)
-	if len(u.members) < 2 {
+	if u.alone() {
 		u.drop() // also one that came up after the others had left
 		return
 	}
@@ -139,6 +139,17 @@ func (u *groupUplink) roster(ctx context.Context, now time.Time, pids []uint32) 
 	}()
 }
 
+// alone says that the first connection is enough: nobody is there but one who gets our media
+// over it. Who joined after another does not, also once that other has left.
+func (u *groupUplink) alone() bool {
+	for _, m := range u.members {
+		if m.reach != reachFirst {
+			return false
+		}
+	}
+	return len(u.members) < 2
+}
+
 // update returns the members to connect for now, and else in how long somebody is due, 0:
 // nobody.
 func (u *groupUplink) update(now time.Time, pids []uint32) (reach []*uplinkMember, wait time.Duration) {
@@ -147,7 +158,7 @@ func (u *groupUplink) update(now time.Time, pids []uint32) (reach []*uplinkMembe
 		if !slices.Contains(pids, pid) { // an uplink keeps its allocate, which names them
 			u.changes++
 			for _, m := range u.members {
-				if m.reach == reachUplink {
+				if m.reach == reachUplink && len(pids) > 1 { // one who is left still gets our media over it
 					m.reach = reachNone
 				}
 			}
@@ -158,7 +169,7 @@ func (u *groupUplink) update(now time.Time, pids []uint32) (reach []*uplinkMembe
 		m := u.members[pid]
 		if m == nil {
 			m = &uplinkMember{joined: now, heard: u.arrived[pid]}
-			if !u.started {
+			if !u.started || len(pids) == 1 { // the first to join gets our media over any connection
 				m.reach = reachFirst
 			}
 		}
@@ -166,12 +177,6 @@ func (u *groupUplink) update(now time.Time, pids []uint32) (reach []*uplinkMembe
 	}
 	u.members, u.started = members, true
 	clear(u.arrived)
-	if len(members) < 2 { // one other gets our media whenever they connected
-		for _, m := range members {
-			m.reach = reachFirst
-		}
-		return nil, 0
-	}
 	if u.connecting {
 		return nil, 0
 	}
@@ -221,7 +226,7 @@ func (u *groupUplink) moved(now time.Time, after bool) {
 	u.changes++
 	for _, m := range u.members {
 		*m = uplinkMember{joined: now}
-		if after {
+		if after || len(u.members) == 1 {
 			m.reach = reachFirst
 		}
 	}

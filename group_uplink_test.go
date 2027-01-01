@@ -45,8 +45,12 @@ func TestGroupUplinkTiming(t *testing.T) {
 			{30 + settle, "", []uint32{2, 3, 4}, 2, 0}},
 		"one after the other": {{0, "", []uint32{2}, 0, 0}, {10, "", []uint32{2, 3}, 0, wait}, {10, "heard", []uint32{3}, 0, 0},
 			{10 + settle, "", []uint32{2, 3, 4}, 1, 0}, {20 + settle, "heard", []uint32{4}, 0, 0}, {20 + 2*settle, "", []uint32{2, 3, 4}, 1, 0}},
-		"back to one, then another": {{0, "", []uint32{2}, 0, 0}, {10, "", []uint32{2, 3}, 0, wait}, {20, "", []uint32{3}, 0, 0},
-			{30, "", []uint32{3, 2}, 0, wait}, {30 + wait, "", []uint32{3, 2}, 1, 0}},
+		"back to one, then another": {{0, "", []uint32{2}, 0, 0}, {10, "", []uint32{2, 3}, 0, wait}, {20, "", []uint32{2}, 0, 0},
+			{30, "", []uint32{2, 3}, 0, wait}, {30 + wait, "", []uint32{2, 3}, 1, 0}},
+		"the first to join leaves": {{0, "", nil, 0, 0}, {10, "", []uint32{2}, 0, 0}, {20, "", []uint32{2, 3}, 0, wait}, {20, "heard", []uint32{3}, 0, 0},
+			{20 + settle, "", []uint32{2, 3}, 1, 0}, {30 + settle, "", []uint32{3}, 0, 0}, {40 + settle, "", []uint32{3, 2}, 0, wait}},
+		"the first to join leaves before the uplink": {{0, "", []uint32{}, 0, 0}, {10, "", []uint32{2}, 0, 0}, {20, "", []uint32{2, 3}, 0, wait},
+			{20, "heard", []uint32{3}, 0, 0}, {30, "", []uint32{3}, 0, settle - 10}, {20 + settle, "", []uint32{3}, 1, 0}},
 		"moved": {{0, "", []uint32{2, 3}, 0, 0}, {10, "moved", nil, 0, 0}, {10, "", []uint32{2, 3}, 0, wait}, {10 + wait, "", []uint32{2, 3}, 2, 0}},
 	} {
 		u := newGroupUplink(func() {}, nil, nil, nil, zerolog.Nop())
@@ -110,6 +114,20 @@ func (uc *uplinkCall) members(host string, devices ...types.JID) {
 	for i, device := range append([]types.JID{uc.self}, devices...) {
 		update.Participants = append(update.Participants, groupCallParticipant{JID: device.ToNonAD(), State: "connected",
 			Devices: []groupCallDevice{{JID: device, PID: uint32(i + 1), HasPID: true}}})
+	}
+	if !uc.eng.applyGroupUpdate(update) {
+		uc.Fatal("the roster was not applied")
+	}
+}
+
+// leavesFirst has B left alone, with the PID they have beside A.
+func (uc *uplinkCall) leavesFirst() {
+	uc.Helper()
+	uc.tx++
+	update := groupCallUpdate{CallID: "CID", CallCreator: uc.self.ToNonAD(), TransactionID: uc.tx, Relay: testRelay(uc.tx, relayA)}
+	for device, pid := range map[types.JID]uint32{uc.self: 1, uc.b: 3} {
+		update.Participants = append(update.Participants, groupCallParticipant{JID: device.ToNonAD(), State: "connected",
+			Devices: []groupCallDevice{{JID: device, PID: pid, HasPID: true}}})
 	}
 	if !uc.eng.applyGroupUpdate(update) {
 		uc.Fatal("the roster was not applied")
@@ -257,6 +275,30 @@ func TestGroupUplink(t *testing.T) {
 	uc.eng.finishCall("CID", "over")
 	uc.isClosed(uc.first, "the first connection")
 	uc.isClosed(seventh, "the last connection")
+}
+
+// [Seen live] The first to join leaves, and the second is left, who gets our media over the
+// uplink only: it stays open. When that dies, they get another.
+func TestGroupUplinkStaysForTheSecond(t *testing.T) {
+	uc := newUplinkCall(t)
+	uc.members(relayA, uc.a, uc.b)
+	packet, _ := protectRawParticipantAudio(t, iota32(), uc.b, []byte{1, 2, 3})
+	uc.first.toUs <- packet
+	uplink := uc.opens(relayA, 2, 3)
+
+	uc.leavesFirst()
+	uc.noDial("the second is left", 600*time.Millisecond)
+	uc.onlyFirstReceives(uplink, "the second is left")
+	for name, ch := range map[string]*fakeRelayChannel{"first": uc.first, "new": uplink} {
+		select {
+		case <-ch.closed:
+			t.Errorf("the %s connection was closed", name)
+		default:
+		}
+	}
+
+	_ = uplink.Close()
+	uc.onlyFirstReceives(uc.opens(relayA, 3), "after a loss")
 }
 
 // A move takes both connections to the new relay, and gets everybody a new uplink there; one
