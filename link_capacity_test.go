@@ -319,15 +319,33 @@ func TestLinkCapacityAfterAnOverload(t *testing.T) {
 	report(60, 400_000)
 	c.second(10e6)
 	c.wantAbout(400_000, "with loss again")
-	report(0, 500_000)
-	for range 10 { // until the gaps before are forgotten
-		c.second(350e3) // less than arrives
+	report(60, 25_000)
+	c.second(10e6)
+	if got := c.told(); got != capacityFloor {
+		t.Errorf("told %d when next to nothing arrives after an overload, want the floor", got)
 	}
-	c.wantAbout(350_000, "with a queue and no loss")
-	for range 20 {
-		report(0, 100_000)
-		c.second(10e6)
-		c.wantAbout(350_000, "while it holds")
+}
+
+// As live after an overload: the gaps of the few packets that come look slower than what arrives,
+// which is no overload, and no reason to tell less than that.
+func TestLinkCapacityIsNoLessThanWhatArrives(t *testing.T) {
+	c := newCapacityTest(t)
+	c.second(138e3)
+	c.reported(&rtp.RtcpReceptionReport{Ssrc: 1, ReceiveRateBps: 178_000})
+	c.second(138e3)
+	c.wantAbout(178_000, "with slow gaps")
+	c.reported(&rtp.RtcpReceptionReport{Ssrc: 1, ReceiveRateBps: 30_000})
+	for range 10 {
+		c.second(38e3)
+	}
+	if got := c.told(); got != capacityFloor {
+		t.Errorf("told %d with little arriving slowly, want the floor", got)
+	}
+	for range 10 {
+		c.second(40e6)
+	}
+	if got := c.told(); got != capacityCeiling {
+		t.Errorf("told %d after slow gaps without loss", got)
 	}
 }
 

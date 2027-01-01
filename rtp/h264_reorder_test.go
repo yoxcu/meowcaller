@@ -160,3 +160,18 @@ func TestH264ReorderingAssemblerKeepsOrientations(t *testing.T) {
 		t.Fatalf("released %v, want one unit of orientation 2", got)
 	}
 }
+
+// A relay sends packets again long after newer ones: they are late however far behind.
+func TestH264ReorderingAssemblerDropsOldPackets(t *testing.T) {
+	now := time.Unix(1000, 0)
+	for _, behind := range []uint16{1, 255, 256, 475, 2000} {
+		var r H264ReorderingAssembler
+		r.Push(now, 5000, 50_000_000, true, -1, []byte{0x65, 0x01})
+		if got, needed := r.Push(now, 5000-behind, 50_000_000-uint32(behind)*5000, true, -1, []byte{0x65, 0x02}); got != nil || needed {
+			t.Errorf("%d behind: %d pictures, keyframe needed %t; want it dropped", behind, len(got), needed)
+		}
+		if got, needed := r.Push(now, 5001, 50_006_000, true, -1, []byte{0x41, 0x03}); len(got) != 1 || needed {
+			t.Errorf("%d behind: the next picture = %d, keyframe needed %t; want it shown", behind, len(got), needed)
+		}
+	}
+}

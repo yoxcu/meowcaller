@@ -25,7 +25,10 @@ const (
 	// capacityHold is how long after an overload we tell no more than what got through then. From
 	// there it is capacityRaise percent more every capacityRaiseEvery, as far as the measurement
 	// goes: some 80 s more from 300 kbit/s to capacityCeiling.
-	capacityHold       = 30 * time.Second
+	capacityHold = 30 * time.Second
+	// capacityFloor is the least we tell: about what a phone begins with untold. After an overload
+	// little arrives for a while, which says nothing about the link.
+	capacityFloor      = 100_000
 	capacityRaise      = 10
 	capacityRaiseEvery = 5 * time.Second
 )
@@ -34,8 +37,9 @@ const (
 // to tell the peer (rtp.FastRR). A sender puts the packets of one picture out in a burst; a
 // narrow point of the way that queues them spaces them by its speed. A limit that lets bursts
 // pass shows only once its queue builds: until then the value is too high, up to
-// capacityCeiling. Once the link was overloaded, which is loss or less measured than what
-// arrives, the value rises slowly only: the peer would fill the link again. See datasheets/fast-rr.md. The zero value is ready.
+// capacityCeiling. What arrives is the least it carries. Once the link was overloaded, which
+// is loss, the value rises slowly only: the peer would fill the link again. See
+// datasheets/fast-rr.md. The zero value is ready.
 type linkCapacity struct {
 	log zerolog.Logger
 
@@ -109,16 +113,16 @@ func (c *linkCapacity) fastRR(now time.Time) *rtp.FastRR {
 		return nil
 	}
 	measured := s.bits / max(s.gap, 1e-6) // bursts can arrive at one instant
-	capacity, limit := measured, "gaps"
-	if measured >= capacityCeiling {
+	capacity, limit := max(measured, float64(s.received), capacityFloor), "gaps"
+	if capacity >= capacityCeiling {
 		capacity, limit = capacityCeiling, ""
 	}
-	overload := capacity < float64(s.received) && limit != ""
-	if s.lossy && float64(s.received) < capacity {
-		capacity, limit, overload = float64(s.received), "loss", true
+	if s.lossy && s.received == 0 {
+		return nil // no receive rate yet to tell
 	}
-	if capacity < 1 {
-		return nil
+	overload := s.lossy && float64(s.received) < capacity
+	if overload {
+		capacity, limit = max(float64(s.received), capacityFloor), "loss"
 	}
 	switch {
 	case overload:

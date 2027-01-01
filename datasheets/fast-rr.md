@@ -93,8 +93,8 @@ on their way to us:
 | bucket of 64 kB (`tc tbf`) | 1500 | 640x424 after 7 s, then mostly still for the rest of the call |
 
 In both the value then went up and down between 90 and 1500 kbit/s within seconds. So an overload
-now holds it: for 30 s at most what got through, then 10 % more every 5 s. Not tried live. It
-changes nothing about the first jump. **A bucket of 64 kB cannot be told from a fast link before
+now holds it: for 30 s at most what got through, then 10 % more every 5 s, and never less than what
+arrives or 100 kbit/s. It changes nothing about the first jump. **A bucket of 64 kB cannot be told from a fast link before
 the jump**: the phone's first 110 to 200 kbit/s stay below 400, so the bucket stays full and every
 packet passes at the speed of the line. The choice is between that overload on such links and
 giving up the jump on all of them: a lower ceiling aims lower (1.1 Mbit/s at 614 kbit/s, by the
@@ -104,6 +104,12 @@ What came late was most of the damage. The relay repeats what is not acknowledge
 side of the channel asks for: in the second call 606 of 1532 video packets came late, half of them by
 more than 24 s and up to 72 s, and 29 never; in the first, 545 of 2098, half by 0.5 s and up to 4.7 s. What is
 late by more than 100 ms is lost for the picture, but uses the link a second time.
+
+Live later that day with the FORWARD TSN loop ended (`third_party/sctp`), before the floor of 100
+kbit/s: on the plain slow link 90 s without a standstill, 114 to 175 kbit/s arriving. On the bucket
+the picture was gone from about 5 to 20 s, then blocky, and steady from 60 s to the end at 200 s.
+For some 40 s after the overload the relay sent old packets again, at up to 14 Mbit/s. From then on
+we told 25 to 200 kbit/s, and 83 arrived: too little for a link of 400, hence the floor.
 
 What remains is what follows the jump. Once a queue builds, the value falls: with the 590 kbit/s
 stream through a bucket of 8 kB at 300 kbit/s we would tell 1500, 1500, 746, 333 and 300 kbit/s,

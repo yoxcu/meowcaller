@@ -7,6 +7,17 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### rtp/h264-reorder — `implemented`
+
+- A video packet more than 256 behind is late too if its timestamp is up to 120 s old. Before, it
+  counted as a stream that began anew: live, packets a relay sent again after an overload, up to 475
+  behind and 29 s old, brought old pictures back for a moment.
+
+### engine/fast-rr — `implemented`
+
+- Only loss counts as an overload, and we never tell less than what arrives or 100 kbit/s. Live
+  after an overload we had told 25 to 38 kbit/s on a link of 400, and the picture stayed poor.
+
 ### relay/forward-tsn — `implemented`
 
 - `third_party/sctp`: pion/sctp v1.11.1 with FORWARD TSNs for SACKs at most every 100 ms. Before, the

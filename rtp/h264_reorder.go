@@ -10,6 +10,10 @@ const (
 	videoGapHoldMax  = 128
 	videoRestartJump = 1000
 	videoLateWindow  = 256
+	// videoLateTime is how old, by its RTP timestamp, a packet further behind than that can be
+	// and is still late, and not the first of a stream that began anew. After an overload a relay
+	// sent packets again up to 475 behind and 72 s old.
+	videoLateTime = 120 * 90000
 )
 
 type videoPacket struct {
@@ -48,7 +52,7 @@ func (r *H264ReorderingAssembler) Push(now time.Time, sequence uint16, timestamp
 	case !r.hasExpected || ahead == 0:
 		r.release(&units, packet)
 		r.drain(&units)
-	case ahead < 0 && ahead > -videoLateWindow:
+	case ahead < 0 && (ahead > -videoLateWindow || r.older(timestamp)):
 	case ahead < 0 || ahead >= videoRestartJump:
 		for _, held := range r.held {
 			r.release(&units, held)
@@ -60,6 +64,13 @@ func (r *H264ReorderingAssembler) Push(now time.Time, sequence uint16, timestamp
 	}
 	r.expire(now, &units)
 	return units, r.assembler.keyframeNeeded
+}
+
+// older reports whether the timestamp is before that of the last released picture, by at most
+// videoLateTime.
+func (r *H264ReorderingAssembler) older(timestamp uint32) bool {
+	behind := r.picture.RTPTimestamp - timestamp
+	return behind > 0 && behind <= videoLateTime
 }
 
 // VideoAccessUnit is one complete, decodable access unit, the RTP timestamp its packets
