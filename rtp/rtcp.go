@@ -390,10 +390,10 @@ func BuildSenderReportWithSdes(localSsrc uint32, stats *RtcpSenderStats, nowMs u
 
 // BuildSenderReportWithSdesAndReception builds WhatsApp's native 1:1 compound
 // report. Its receive block is the RFC 3550 layout followed by six words of transport
-// statistics: the first is the bytes received, the sixth the receive rate. The others stay zero,
-// the native unavailable value: the second is where a multi-session report has its bandwidth estimate,
-// which we do not make, and what the third to fifth say is not known. Without stats, from who
-// has sent no RTP, it is the Receiver Report form (reportHead).
+// statistics: the first is the bytes received, the sixth the receive rate. The others stay
+// zero, the native unavailable value: the second is where a multi-session report has its
+// bandwidth estimate, which we do not make, and what the third to fifth say is not known.
+// Without stats, from who has sent no RTP, it is the Receiver Report form (reportHead).
 // Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d7a209fb5ec1d67ac2b1a708547f4679f9846924/wacore/src/voip/rtcp.rs#L382-L391
 // Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5c6f40166eec139569708e9583bccb90d82011a4/wacore/src/voip/rtcp.rs#L1077-L1224
 // Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d37b1756d05fb34c9b6c2410c48dd20d27394929/wacore/src/voip/rtcp.rs#L461-L583

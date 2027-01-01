@@ -47,26 +47,54 @@ From WhatsApp Web's engine and the settings the server sends, not shown for a ph
 - A pair is two packets in a row, by arrival and by sequence number, of one picture: the same
   timestamp, no marker on the first. In group calls pictures share timestamps. The capacity is
   the bits of the second packets over the time between the two arrivals, summed over all pairs.
-- The first value needs 10 pairs. From then on the sums are halved once a second.
+- The first value needs 10 pairs. From then on the sums are halved once a second. After a second
+  without video, as when the peer's camera was off, all starts anew.
 - Never more than 1500000, the value tried live. It means "at least this".
-- From 5 % loss in our latest report on the stream, no more than that report's receive rate, and
-  nothing if there is none yet.
+- From 5 % loss in our latest report on the stream, if that is three packets or more, no more than
+  that report's receive rate, and nothing if there is none yet. A phone starts with some 20
+  packets a second: one or two lost must not end its jump.
 - One fast RR a second at most, on one packet, none if no video came for a second. It travels in
   our video, so without our camera there is none, and later than about 10 s into the peer's video
   no jump is expected of it.
 - Not in group calls, which also ends it when a 1:1 call becomes one: a group's bitrates seem to
   come from the relay, and one receiver's link says nothing about another's.
 
-The ten pairs, the halving and the 5 % are our choice. The measured version has not run live. Over
-the logged arrival times of 39 video streams of phones and WhatsApp Web it gives:
+The ten pairs, the halving, the 5 % and the three packets are our choice. The measured version
+has not run live. Over the logged arrival times of 39 video streams of phones and WhatsApp Web it
+gives:
 
 - the first value after 0.6 s in the median, 3.0 s for 90 % of them, 0.9 s in the two calls above,
   which would have been told 1500000 throughout;
-- through a simulated slower link with 5 ms of random delay, 20 runs each, a value that allows the
-  jump in 0 % of the streams at 300 and 500 kbit/s, 7 % at 800 and 45 % at 1000;
-- 0.45 to 0.51 Mbit/s for the 590 kbit/s stream through 500 kbit/s, and 0.27 to 0.32 through 300.
+- through simulated slower links, 20 runs each, a value that allows the jump within 10 s in this
+  share of the runs:
 
-Links that drop packets rather than queue them were not simulated: there only the loss rule helps.
+| link | 300 kbit/s | 500 | 800 | 1000 |
+|---|---|---|---|---|
+| queues every packet, 5 ms of random delay | 0 % | 0 % | 7 % | 41 % |
+| queues every packet, delivers every 10 ms | 0 % | 0 % | 5 % | 54 % |
+| queues every packet, delivers every 40 ms | 0 % | 8 % | 54 % | 95 % |
+| token bucket of 3 kB, 5 ms of random delay | 84 % | 99 % | 100 % | 100 % |
+| token bucket of 8 kB, 5 ms of random delay | 100 % | 100 % | 100 % | 100 % |
+
+### Where it does not protect
+
+**A limit that lets bursts pass** (a token bucket: `tc tbf`, and probably many throttled tariffs
+and routers) **is not seen at the start.** The first small pictures are below the limit and pass at
+the speed of the line, so we tell 1500000, just as if it were fixed, and the phone may jump. No
+measurement of gaps can see such a limit before its bucket is empty. A link that delivers in
+batches, as mobile networks and Wi-Fi can, is overrated less often.
+
+What remains is what follows the jump. Once a queue builds, the value falls: with the 590 kbit/s
+stream through a bucket of 8 kB at 300 kbit/s we would tell 1500, 1500, 746, 333 and 300 kbit/s,
+a second apart. If the limit drops packets instead, only the loss rule lowers it. The rest is the
+phone's own control, whose speed is not measured. When the queue is gone the value rises again,
+up to 1500000, which could repeat the overload.
+
+So before this is used outside of tests, try it live on a limit of 300 and of 500 kbit/s, each
+as a plain slow link and as a token bucket of 8 kB or more, and see how fast the phone slows down
+and whether it jumps again. If it is slow, a lower ceiling is the next thing to try: 1.1 Mbit/s
+would aim at 614 kbit/s by the rule above, untested.
+
 A sender that spaces the packets of a picture is measured too low and does what it does untold.
 
 ## Validation

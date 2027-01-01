@@ -15,17 +15,20 @@ const (
 	// capacityPairs is how many pairs of packets the first value needs.
 	capacityPairs = 10
 	// capacityLoss is the RtcpReceptionReport.FractionLost, 5 %, from which a link carries no
-	// more than what arrived.
-	capacityLoss = 13
+	// more than what arrived, if it is at least capacityLostPackets: a phone starts with some 20
+	// packets a second, of which one or two lost say nothing.
+	capacityLoss        = 13
+	capacityLostPackets = 3
 	// fastRRInterval is the time between two fast RRs, as phones send them. In the same time
 	// the measurement forgets half of what it knows, once it has its first value.
 	fastRRInterval = time.Second
 )
 
 // linkCapacity measures in a 1:1 call what the link carries of the peer's video, and says when
-// to tell the peer (rtp.FastRR). A sender puts the packets of one picture out in a burst; the
-// narrowest point of the way spaces them by its speed. The zero value is ready.
-// See datasheets/fast-rr.md.
+// to tell the peer (rtp.FastRR). A sender puts the packets of one picture out in a burst; a
+// narrow point of the way that queues them spaces them by its speed. A limit that lets bursts
+// pass shows only once its queue builds: until then the value is too high, up to
+// capacityCeiling. See datasheets/fast-rr.md. The zero value is ready.
 type linkCapacity struct {
 	log zerolog.Logger
 
@@ -35,7 +38,8 @@ type linkCapacity struct {
 	limit  string    // what kept it below capacityCeiling, "": nothing
 }
 
-// measuredStream is the measurement of one stream of the peer.
+// measuredStream is the measurement of one stream of the peer, from its first packet or its
+// first after fastRRInterval of silence, as when the peer's camera was off.
 type measuredStream struct {
 	began  time.Time
 	last   rtp.RtpHeader
@@ -46,8 +50,10 @@ type measuredStream struct {
 	gap      float64 // between their two arrivals, in seconds
 	halvedAt time.Time
 
-	lost     uint8 // of our latest report on it, FractionLost and ReceiveRateBps
-	received uint32
+	lost      uint8 // of our latest report on it, FractionLost and ReceiveRateBps
+	received  uint32
+	lossy     bool  // that report has a loss that counts
+	lostSoFar int32 // its CumulativeLost, which goes on over a silence
 }
 
 // packet takes an authenticated video packet of the peer, of that many bytes, as it arrived.
@@ -55,8 +61,10 @@ func (c *linkCapacity) packet(now time.Time, h rtp.RtpHeader, bytes int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := &c.stream
-	if s.began.IsZero() || h.Ssrc != s.last.Ssrc {
+	if h.Ssrc != s.last.Ssrc {
 		*s = measuredStream{began: now, halvedAt: now}
+	} else if now.Sub(s.lastAt) >= fastRRInterval {
+		*s = measuredStream{began: now, halvedAt: now, lostSoFar: s.lostSoFar}
 	} else {
 		if s.pairs >= capacityPairs && now.Sub(s.halvedAt) >= fastRRInterval {
 			s.bits, s.gap, s.halvedAt = s.bits/2, s.gap/2, now
@@ -76,7 +84,8 @@ func (c *linkCapacity) reported(r *rtp.RtcpReceptionReport) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s := &c.stream; r.Ssrc == s.last.Ssrc {
-		s.lost, s.received = r.FractionLost, r.ReceiveRateBps
+		s.lossy = r.FractionLost >= capacityLoss && r.CumulativeLost-s.lostSoFar >= capacityLostPackets
+		s.lost, s.received, s.lostSoFar = r.FractionLost, r.ReceiveRateBps, r.CumulativeLost
 	}
 }
 
@@ -94,7 +103,7 @@ func (c *linkCapacity) fastRR(now time.Time) *rtp.FastRR {
 	if measured >= capacityCeiling {
 		capacity, limit = capacityCeiling, ""
 	}
-	if s.lost >= capacityLoss && float64(s.received) < capacity {
+	if s.lossy && float64(s.received) < capacity {
 		capacity, limit = float64(s.received), "loss"
 	}
 	if capacity < 1 {

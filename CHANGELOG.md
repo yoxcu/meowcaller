@@ -14,9 +14,11 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   `datasheets/fast-rr.md`). Live, told a fixed 1.5 Mbit/s, a phone sent 590 kbit/s after 4.5 s
   and 640x424 after 5.7 s; untold, 110 kbit/s and 320x212 for the whole call.
   - The capacity is measured, from the gaps between the packets of one picture, and never more
-    than 1.5 Mbit/s. From 5 % loss on it is no more than what we receive. Nothing is told before
-    ten such gaps or while nothing comes of the peer. This has not run live; over the packet
-    times of the two calls above it gives 1.5 Mbit/s throughout.
+    than 1.5 Mbit/s. From 5 % loss on, three packets at least, it is no more than what we
+    receive. Nothing is told before ten such gaps or while nothing comes of the peer. This has not
+    run live; over the packet times of the two calls above it gives 1.5 Mbit/s throughout.
+  - A slow link that lets bursts pass (a token bucket) is told as fast until its queue builds. To
+    be tried live before use.
   - It needs our camera. Not in group calls.
 
 ### engine/group-video — `implemented`

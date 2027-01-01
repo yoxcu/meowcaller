@@ -211,9 +211,14 @@ func TestLinkCapacityFollowsTheLink(t *testing.T) {
 
 func TestLinkCapacityUnderLoss(t *testing.T) {
 	c := newCapacityTest(t)
-	report := func(ssrc uint32, lost uint8, received uint32) {
-		c.reported(&rtp.RtcpReceptionReport{Ssrc: ssrc, FractionLost: lost, ReceiveRateBps: received})
+	var lostSoFar int32
+	packets := func(n int32, ssrc uint32, lost uint8, received uint32) {
+		lostSoFar += n
+		c.reported(&rtp.RtcpReceptionReport{Ssrc: ssrc, FractionLost: lost, CumulativeLost: lostSoFar, ReceiveRateBps: received})
 		c.pictures(15, at(10e6))
+	}
+	report := func(ssrc uint32, lost uint8, received uint32) {
+		packets(int32(min(lost, 3)), ssrc, lost, received)
 	}
 	want := func(want uint32, when string) {
 		t.Helper()
@@ -241,6 +246,19 @@ func TestLinkCapacityUnderLoss(t *testing.T) {
 	report(1, 0, 300_000)
 	want(capacityCeiling, "once a report is clean")
 	c.wantLines(2, `"why":"recovered"`)
+	packets(2, 1, 28, 100_000)
+	want(capacityCeiling, "with two lost of a few packets")
+	packets(3, 1, 28, 100_000)
+	want(100_000, "with three")
+
+	// The peer's camera was off: what was lost and measured before says nothing now.
+	c.now = c.now.Add(fastRRInterval)
+	c.pictures(1, at(500e3))
+	want(0, "after 5 pairs since the silence")
+	c.pictures(1, at(500e3))
+	c.wantAbout(500_000, "after 10 pairs since the silence")
+	packets(2, 1, 28, 100_000)
+	want(capacityCeiling, "with two lost since the silence")
 }
 
 func TestLinkCapacityIsToldOnceASecond(t *testing.T) {
@@ -320,7 +338,8 @@ func TestFastRRInTheCall(t *testing.T) {
 	want(1, told(1, 3), "after more than 10 pairs")
 	time.Sleep(fastRRInterval)
 	want(0, told(0, 2), "while nothing comes of the peer")
-	want(1, told(1, 2), "a second later")
+	want(0, told(4, 4), "after 8 pairs since the silence")
+	want(1, told(2, 3), "after more than 10")
 
 	gt.members(4, gt.member, mediaTestJID("333", 7))
 	if !gt.eng.multiParty("CID") {
